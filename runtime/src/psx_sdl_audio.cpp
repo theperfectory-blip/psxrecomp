@@ -67,6 +67,16 @@ extern "C" int psx_sdl_audio_resume(SDL_AudioDeviceID)
                : -1;
 }
 
+/* pausa1: congelar/reanudar la salida del dispositivo (el stream no se cierra,
+ * así que al reanudar todo queda como estaba). */
+extern "C" int psx_sdl_audio_pause(SDL_AudioDeviceID, int paused)
+{
+    if (!s_audio_stream) return -1;
+    if (paused)
+        return SDL_PauseAudioStreamDevice(s_audio_stream) ? 0 : -1;
+    return SDL_ResumeAudioStreamDevice(s_audio_stream) ? 0 : -1;
+}
+
 extern "C" void psx_sdl_audio_close(SDL_AudioDeviceID)
 {
     if (s_audio_stream) SDL_DestroyAudioStream(s_audio_stream);
@@ -137,6 +147,16 @@ extern "C" SDL_AudioDeviceID psx_sdl_audio_open(
 extern "C" int psx_sdl_audio_resume(SDL_AudioDeviceID device)
 {
     SDL_PauseAudioDevice(device, 0);
+    return 0;
+}
+
+/* pausa1: congelar/reanudar la salida del dispositivo. SDL_PauseAudioDevice
+ * espera a que termine la callback, así que al volver ya no hay quien consuma
+ * del anillo. */
+extern "C" int psx_sdl_audio_pause(SDL_AudioDeviceID device, int paused)
+{
+    if (!device) return -1;
+    SDL_PauseAudioDevice(device, paused ? 1 : 0);
     return 0;
 }
 

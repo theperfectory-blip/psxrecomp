@@ -82,6 +82,11 @@ static const PsxKeyBinds s_default_binds = PSXKB_DEFAULTS;
  * "primary, alt" on one line. */
 static PsxKeyBinds       s_alt_binds;
 
+/* pausa1: atajo del programa (no del mando), [hotkeys] en keybinds.ini.
+ * Space por defecto; en el teclado tambien vale Pause/Inter, que el runtime
+ * acepta siempre ademas de este valor. */
+static SDL_Scancode      s_hotkey_pause = SDL_SCANCODE_SPACE;
+
 typedef struct {
     const char *name;   /* ini key */
     const char *label;  /* pretty label for the launcher */
@@ -125,6 +130,17 @@ static void trim(char *s) {
     char *start = s;
     while (*start && isspace((unsigned char)*start)) start++;
     if (start != s) memmove(s, start, strlen(start) + 1);
+}
+
+/* pausa1: comparacion de nombres sin distinguir mayusculas ("hotkeys"). */
+static int name_eq_ci(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
+        ++a;
+        ++b;
+    }
+    return *a == 0 && *b == 0;
 }
 
 static SDL_Scancode name_to_scancode(const char *name) {
@@ -254,6 +270,14 @@ static void write_ini(const char *path) {
         write_player_section(f, section, &s_binds.player[p],
                              &s_alt_binds.player[p]);
     }
+    /* pausa1: atajo del programa. La tecla Pause/Inter del teclado funciona
+     * siempre, ademas de la que se ponga aqui. */
+    fprintf(f,
+        "[hotkeys]\n"
+        "# pausa1: congela/reanuda el juego en cualquier pantalla.\n"
+        "# Ademas de esta tecla, la tecla Pause/Inter del teclado siempre vale.\n"
+        "# \"None\" deja solo la tecla Pause/Inter.\n"
+        "pausa = %s\n\n", scancode_to_name(s_hotkey_pause));
     fclose(f);
     printf("[Keybinds] Wrote %s\n", path);
 }
@@ -279,6 +303,7 @@ static void load_ini(const char *path) {
     FILE *f = fopen(path, "r");
     if (!f) return;
     PsxPlayerBinds *current = NULL, *current_alt = NULL;
+    int in_hotkeys = 0;
     char line[256];
     while (fgets(line, sizeof(line), f)) {
         trim(line);
@@ -288,6 +313,9 @@ static void load_ini(const char *path) {
             if (end) *end = '\0';
             const char *section = line + 1;
             current = NULL; current_alt = NULL;
+            /* pausa1: [hotkeys] guarda atajos del programa, no del mando. */
+            in_hotkeys = name_eq_ci(section, "hotkeys") ||
+                         name_eq_ci(section, "atajos");
             if (!strncmp(section, "player", 6)) {
                 int n = atoi(section + 6);
                 if (n >= 1 && n <= PSXKB_MAX_PLAYERS) {
@@ -303,6 +331,17 @@ static void load_ini(const char *path) {
         char *key = line, *val = eq + 1;
         trim(key); trim(val);
         for (char *c = key; *c; c++) *c = (char)tolower((unsigned char)*c);
+        if (in_hotkeys) {
+            /* pausa1: solo existe la pausa del programa por ahora. */
+            if (!strcmp(key, "pausa") || !strcmp(key, "pause")) {
+                s_hotkey_pause = name_to_scancode(val);
+                if (s_hotkey_pause == SDL_SCANCODE_UNKNOWN &&
+                    !name_eq_ci(val, "none") && !name_eq_ci(val, ""))
+                    fprintf(stderr, "[Keybinds] pausa: tecla desconocida '%s'\n",
+                            val);
+            }
+            continue;
+        }
         if (!current) continue;
         /* Optional alternate binding after a comma: "cross = X, Mouse1". */
         char *comma = strchr(val, ',');
@@ -333,6 +372,8 @@ void psx_keybinds_init(const char *exe_path) {
 }
 
 const PsxKeyBinds *psx_keybinds_get(void) { return &s_binds; }
+
+SDL_Scancode psx_keybinds_hotkey_pause(void) { return s_hotkey_pause; }
 
 static const PsxPlayerBinds *player_binds_c(int player) {
     if (player < 1 || player > PSXKB_MAX_PLAYERS) return &s_binds.player[0];

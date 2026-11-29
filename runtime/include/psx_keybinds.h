@@ -122,6 +122,11 @@ void         psx_keybinds_reset_player(int player);
  * psx_keybinds_init; call that first). */
 void         psx_keybinds_save(void);
 
+/* pausa1: programa — tecla que congela/reanuda el juego (keybinds.ini
+ * [hotkeys] pausa = Space). Default Space; "None" la deja sin tecla (la tecla
+ * Pause/Inter del teclado sigue valiendo siempre, la añade el runtime). */
+SDL_Scancode psx_keybinds_hotkey_pause(void);
+
 #ifdef __cplusplus
 }
 #endif

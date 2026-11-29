@@ -107,6 +107,12 @@ void rab_pull(rab_bridge *b, int16_t *out, int frames);
 /* Current ring fill expressed in milliseconds of source audio. */
 double rab_fill_ms(const rab_bridge *b);
 
+/* pausa1: descarta todo el audio de origen sin consumir (pausa del programa).
+ * El cursor de lectura salta al final y la ganancia vuelve a 0; con primed=1
+ * la reanudacion entra en ~3 ms en vez de esperar a llenar el objetivo. Llamar
+ * con el dispositivo pausado o bajo el candado del consumidor. */
+void rab_flush(rab_bridge *b);
+
 void rab_get_stats(const rab_bridge *b, rab_stats *out);
 
 #ifdef __cplusplus
@@ -236,6 +242,16 @@ double rab_fill_ms(const rab_bridge *b) {
     double fill = (double)b->in_count - b->out_pos;
     if (fill < 0.0) fill = 0.0;
     return fill * 1000.0 / b->cfg.source_rate;
+}
+
+void rab_flush(rab_bridge *b) {
+    if (!b) return;
+    b->out_pos = (double)b->in_count;   /* drop every unread source frame */
+    b->gain    = 0.0;                   /* re-enter through the smooth gate */
+    b->primed  = 1;                     /* resume after half a window, not 180 ms */
+    b->err_lp  = 0.0;
+    b->corr    = 0.0;
+    b->corr_i  = 0.0;
 }
 
 void rab_push(rab_bridge *b, const int16_t *in, int frames) {

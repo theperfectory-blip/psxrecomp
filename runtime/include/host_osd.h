@@ -21,6 +21,11 @@ void host_osd_push(const char *msg, int duration_ms);
 
 /* Persistent top-left status text. Passing NULL/empty clears it. */
 void host_osd_set_status(const char *msg);
+
+/* pausa1: aviso «PAUSA» del programa. A diferencia de los toasts/status, se
+ * dibuja también en builds sin RECOMP_LAUNCHER (el OSD visual normal está
+ * apagado ahí). 1 = mostrar, 0 = quitar. */
+void host_osd_set_pause(int on);
 /* Independent diagnostic rows; NULL/empty clears a row. Host presentation
  * only, retaining runtime toasts/status and leaving guest VRAM untouched. */
 void host_osd_set_diagnostics(const char *first, const char *second);

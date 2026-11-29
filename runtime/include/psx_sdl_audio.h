@@ -21,6 +21,9 @@ typedef struct PsxSdlAudioSpec {
 SDL_AudioDeviceID psx_sdl_audio_open(
     const PsxSdlAudioSpec *want, PsxSdlAudioSpec *have);
 int psx_sdl_audio_resume(SDL_AudioDeviceID device);
+/* pausa1: detiene/reanuda la salida del dispositivo sin cerrarlo (la pausa
+ * del programa). El audio ya encolado se descarta con psx_sdl_audio_clear. */
+int psx_sdl_audio_pause(SDL_AudioDeviceID device, int paused);
 void psx_sdl_audio_close(SDL_AudioDeviceID device);
 void psx_sdl_audio_clear(SDL_AudioDeviceID device);
 Uint32 psx_sdl_audio_queued_size(SDL_AudioDeviceID device);

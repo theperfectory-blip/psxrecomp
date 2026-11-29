@@ -144,6 +144,8 @@ static int      s_vol_active;
 static int      s_vol_dirty = 1;
 
 static int      s_needs_clear;
+/* pausa1: aviso «PAUSA» independiente del gate RECOMP_LAUNCHER. */
+static int      s_pause_active;
 
 #define OSD_IMG_W  ((OSD_PAD_X * 2 + OSD_MAX_CHARS * OSD_GLYPH_W) * OSD_SCALE)
 #define OSD_IMG_H  ((OSD_PAD_Y * 2 + OSD_GLYPH_H * 3) * OSD_SCALE)
@@ -354,6 +356,14 @@ void host_osd_push(const char *msg, int duration_ms) {
 #endif
 }
 
+void host_osd_set_pause(int on) {
+    on = on ? 1 : 0;
+    if (s_pause_active == on) return;
+    s_pause_active = on;
+    s_img_dirty = 1;
+    s_needs_clear = 1;
+}
+
 void host_osd_set_status(const char *msg) {
 #if !HOST_OSD_VISUAL
     (void)msg;
@@ -423,22 +433,21 @@ int host_osd_needs_present(void) {
     if (psx_rewind_needs_present()) return 1;
     if (psx_savestate_menu_needs_present()) return 1;
 #if !HOST_OSD_VISUAL
-    return 0;
+    return s_pause_active || s_needs_clear;
 #else
+    if (s_pause_active) return 1;
     if (msg_visible() || s_status_active || s_diagnostic_active || vol_visible()) return 1;
     return s_needs_clear;
 #endif
 }
 
 int host_osd_image(const uint32_t **pixels, int *w, int *h) {
-#if !HOST_OSD_VISUAL
-    if (pixels) *pixels = NULL;
-    if (w) *w = 0;
-    if (h) *h = 0;
-    return 0;
-#else
+#if HOST_OSD_VISUAL
     const int show_msg = msg_visible();
-    if (!show_msg && !s_status_active && !s_diagnostic_active) {
+#else
+    const int show_msg = 0;
+#endif
+    if (!show_msg && !s_status_active && !s_diagnostic_active && !s_pause_active) {
         if (pixels) *pixels = NULL;
         if (w) *w = 0;
         if (h) *h = 0;
@@ -446,7 +455,9 @@ int host_osd_image(const uint32_t **pixels, int *w, int *h) {
     }
     if(s_img_dirty || s_status_dirty || s_diagnostic_dirty) {
         char text[3*OSD_MAX_CHARS+3];
-        const char *main=show_msg?s_msg:(s_status_active?s_status_msg:"");
+        /* pausa1: la pausa manda sobre el status (p. ej. el lector de FPS). */
+        const char *main = s_pause_active ? "PAUSA"
+                         : (show_msg ? s_msg : (s_status_active ? s_status_msg : ""));
         snprintf(text,sizeof text,"%s%s%s%s%s",main,
             main[0] && s_diagnostic_msg[0][0]?"\n":"",s_diagnostic_msg[0],
             (main[0] || s_diagnostic_msg[0][0]) && s_diagnostic_msg[1][0]?"\n":"",
@@ -457,7 +468,6 @@ int host_osd_image(const uint32_t **pixels, int *w, int *h) {
     if (w) *w = s_img_w;
     if (h) *h = s_img_h;
     return 1;
-#endif
 }
 
 int host_osd_volume_image(const uint32_t **pixels, int *w, int *h) {
@@ -483,6 +493,9 @@ int host_osd_volume_image(const uint32_t **pixels, int *w, int *h) {
 
 void host_osd_present_done(void) {
 #if !HOST_OSD_VISUAL
+    /* pausa1: sin OSD normal solo existe el aviso de pausa; al quitarlo, un
+     * fotograma de limpieza y se vuelve a poder saltar presents idénticos. */
+    if (!s_pause_active) s_needs_clear = 0;
     return;
 #else
     if (!s_active && !s_status_active && !s_diagnostic_active && !s_vol_active) s_needs_clear = 0;
@@ -515,6 +528,22 @@ void host_osd_draw_sdl(struct SDL_Renderer *renderer) {
             sdl_blit_argb(renderer, &s_sdl_vol_tex, &s_sdl_vol_tw, &s_sdl_vol_th,
                           px, w, h, x, y, dw, dh);
         }
+    }
+    host_osd_present_done();
+#else
+    {   /* pausa1: «PAUSA» visible aunque el OSD normal esté apagado. */
+        const uint32_t *px = NULL;
+        int w = 0, h = 0;
+        int lw = 640, lh = 480;
+        int ui, margin;
+        sdl_logical_size(renderer, &lw, &lh);
+        ui = lh / 480;
+        if (ui < 1) ui = 1;
+        if (ui > 8) ui = 8;
+        margin = 8 * ui;
+        if (host_osd_image(&px, &w, &h) && px)
+            sdl_blit_argb(renderer, &s_sdl_tex, &s_sdl_tw, &s_sdl_th, px, w, h,
+                          margin, margin, w * ui, h * ui);
     }
     host_osd_present_done();
 #endif

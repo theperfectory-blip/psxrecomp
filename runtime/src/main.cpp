@@ -1469,6 +1469,11 @@ extern "C" void psx_mod_set_savestate_blocked(int blocked) {
 }
 static uint32_t      g_savestate_input_guard_min_until = 0;
 static uint32_t      g_savestate_input_guard_max_until = 0;
+/* pausa1: pausa del PROGRAMA. Se entra desde sdl_vblank_present_body (dentro
+ * del vblank), así que la CPU, el contador de fotogramas y los temporizadores
+ * del juego quedan congelados; la ventana y el puerto 4370 siguen vivos. */
+static int           g_pausa_pedida = 0;   /* atajo pulsado, se entra al salir del drain */
+static int           g_pausa_activa = 0;   /* bucle de pausa en curso */
 static int           g_headless       = 0;   /* debug/CI frontend: no SDL window/audio */
 /* Test frontend: the full windowed runtime (presenter, frame interpolation,
  * render passes) in a window that is never shown. For automated checks of
@@ -8081,6 +8086,135 @@ static void savestate_menu_host_pause_loop(void) {
     savestate_input_guard_arm();
 }
 
+/* pausa1: ¿esta pulsación es el atajo de pausa del programa? La tecla de
+ * keybinds.ini [hotkeys] pausa (Space por defecto) y, siempre, Pause/Inter. */
+static int pausa_tecla_coincide(int key, int scancode, int mod) {
+    (void)key;
+    if (mod & (KMOD_CTRL | KMOD_ALT | KMOD_GUI)) return 0;
+    const SDL_Scancode sc = psx_keybinds_hotkey_pause();
+    if (scancode == (int)SDL_SCANCODE_PAUSE) return 1;
+    return sc != SDL_SCANCODE_UNKNOWN && scancode == (int)sc;
+}
+
+/* pausa1: silencia la salida mientras dure la pausa. Se para el dispositivo
+ * (deja de consumir), se tira lo encolado y se vacía el puente DRC: al
+ * reanudar no queda sonido viejo pegado. */
+static void pausa_audio_suspender(void) {
+#ifndef PSX_SDL_NO_AUDIO
+    if (!sdl_audio_device) return;
+    (void)psx_sdl_audio_pause(sdl_audio_device, 1);
+    psx_sdl_audio_clear(sdl_audio_device);
+    if (s_drc_ready) {
+        psx_sdl_audio_lock(sdl_audio_device);
+        rab_flush(&s_drc);
+        psx_sdl_audio_unlock(sdl_audio_device);
+    }
+#endif
+}
+
+/* pausa1: reanuda la salida con la misma rampa de 40 ms que un desmuteo. El
+ * primer pump descarta las muestras que el SPU hubiera dejado a medias. */
+static void pausa_audio_reanudar(void) {
+#ifndef PSX_SDL_NO_AUDIO
+    if (!sdl_audio_device) return;
+    psx_sdl_audio_clear(sdl_audio_device);
+    (void)psx_sdl_audio_pause(sdl_audio_device, 0);
+    g_audio_cycle_resync = 1;
+    g_audio_unmute_resync = 1;
+    sdl_audio_fadein_left = sdl_audio_fade_samples;
+#endif
+}
+
+/* pausa1: re-presenta el último fotograma (congelado) con el aviso encima.
+ * A ~10 Hz basta para que la ventana se repinte y present_shot responda. */
+static void pausa_presentar(int forzar) {
+    static uint32_t s_prox_ms;
+    const uint32_t ahora = (uint32_t)SDL_GetTicks();
+    if (!forzar && (int32_t)(ahora - s_prox_ms) < 0) return;
+    s_prox_ms = ahora + 100u;
+    if (g_headless) return;
+#ifndef PSX_SDL_NO_RENDER
+    if (g_gl_active) {
+        gl_renderer_set_interpolation_suspended(1);
+        (void)gl_renderer_present_hold_last();
+    } else if (g_vk_active) {
+        vk_renderer_present_blank();
+    } else if (sdl_renderer) {
+        SDL_SetRenderDrawColor(sdl_renderer, 0, 0, 0, 255);
+        SDL_RenderClear(sdl_renderer);
+        if (sdl_texture && s_sw_hold_valid)
+            SDL_RenderCopy(sdl_renderer, sdl_texture, &s_sw_hold_src,
+                           &s_sw_hold_dst);
+        host_osd_draw_sdl(sdl_renderer);
+        SDL_RenderPresent(sdl_renderer);
+    }
+#endif
+}
+
+/* pausa1: bucle de pausa del programa. Corre dentro del vblank presente, así
+ * que el invitado no avanza ni un ciclo. El puerto de depuración sigue
+ * atendiendo (frame/read_ram/screenshot/frame_range) y el mando no reanuda:
+ * solo la tecla de pausa. */
+static void pausa_host_loop(void) {
+    g_pausa_activa = 1;
+    psx_local_mouse_begin(sdl_window, false);
+    psx_local_mouse_reset();
+    freeze_heartbeat_set_paused(1);
+    /* El fotograma no avanza: no se re-captura el anillo de presentados (si no,
+     * las re-presentaciones de la pausa llenarían el historial con duplicados).
+     * Se restaura el estado previo (una marca de captura puede tenerlo helado). */
+    const int anillo_helado = present_image_ring_frozen();
+    present_image_ring_set_frozen(1);
+    host_osd_set_pause(1);
+    pausa_audio_suspender();
+    pausa_presentar(1);
+    while (g_pausa_activa) {
+#ifndef PSX_NO_DEBUG_TOOLS
+        debug_server_poll();
+#endif
+        if (g_headless) {
+            starvation_watchdog_heartbeat();
+            SDL_Delay(8);
+            continue;
+        }
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) {
+            (void)psx_local_mouse_event(ev);
+            if (ev.type == SDL_QUIT) {
+                psx_crash_trace_set_exit_origin("sdl_window_close");
+                shutdown_runtime();
+                std::exit(0);
+            } else if (ev.type == SDL_CONTROLLERDEVICEADDED) {
+                refresh_player_devices();
+            } else if (ev.type == SDL_CONTROLLERDEVICEREMOVED) {
+                close_controller();
+                refresh_player_devices();
+            } else if (ev.type == SDL_KEYDOWN) {
+#if defined(PSX_SDL3)
+                const SDL_Keymod mod = ev.key.mod;
+                const SDL_Scancode scancode = ev.key.scancode;
+                const int repeat = ev.key.repeat ? 1 : 0;
+#else
+                const Uint16 mod = ev.key.keysym.mod;
+                const SDL_Scancode scancode = ev.key.keysym.scancode;
+                const int repeat = ev.key.repeat ? 1 : 0;
+#endif
+                if (!repeat && pausa_tecla_coincide(0, (int)scancode, (int)mod))
+                    g_pausa_activa = 0;
+            }
+        }
+        pausa_presentar(0);
+        starvation_watchdog_heartbeat();
+        SDL_Delay(8);
+    }
+    host_osd_set_pause(0);
+    pausa_audio_reanudar();
+    /* Ninguna pulsación hecha durante la pausa llega al juego al salir. */
+    savestate_input_guard_arm();
+    freeze_heartbeat_set_paused(0);
+    present_image_ring_set_frozen(anillo_helado);
+}
+
 /* Epilogue for netplay admit/pace AFTER all C++ RAII in the present body
  * is destroyed — episode snap load longjmps via psx_netplay_rb_flush_resume and
  * must not cross non-trivial destructors (UB / guest crash). */
@@ -8218,7 +8352,26 @@ static bool drain_host_events() {
                 debug_toggles_on() && debug_toggle_key((int)key, nullptr, 0))
                 continue;
 #endif
-            if (!key_repeat &&
+            /* pausa1: atajo del programa. No se interpreta con los menús del
+             * anfitrión abiertos (ahí Space ya es "aceptar") ni en netplay. */
+            if (!key_repeat && !savestate_menu_open && !psx_rewind_is_open() &&
+                !psx_netplay_active() &&
+                pausa_tecla_coincide((int)key, (int)scancode, (int)mod)) {
+                /* La tecla tampoco debe actuar como botón del mando. Solo se
+                 * suprime si de verdad está asignada a algún botón; así el
+                 * bloqueo se libera solo al soltarla (held_sc). */
+                for (int s = 1; s <= PSX_MAX_PLAYERS; ++s) {
+                    for (int b = 0; b < psx_keybinds_button_count(); ++b) {
+                        if (psx_keybinds_get_button(s, b) == scancode ||
+                            psx_keybinds_get_button_alt(s, b) == scancode) {
+                            psx_keybinds_suppress_control(s, scancode);
+                            break;
+                        }
+                    }
+                }
+                g_pausa_pedida = 1;
+            }
+            else if (!key_repeat &&
                 host_keymap_match_event(HOST_KEYMAP_REWIND, (int)key,
                                         (int)scancode, (int)mod)) {
                 psx_local_mouse_reset();
@@ -8495,6 +8648,12 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
         fast_forward_toggle_poll_buttons();
         psx_rewind_note_frame();
         psx_rewind_present_tick((uint32_t)SDL_GetTicks());
+        /* pausa1: la pausa del programa se toma aquí, ya dentro del vblank y
+         * antes de muestrear el mando: el invitado no da ni un ciclo más. */
+        if (g_pausa_pedida) {
+            g_pausa_pedida = 0;
+            pausa_host_loop();
+        }
         if (savestate_menu_open)
             savestate_menu_host_pause_loop();
         if (psx_rewind_is_open())
@@ -8883,6 +9042,10 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
                 psx_local_mouse_begin(sdl_window, local_mouse_live(override));
                 if (!drain_host_events()) return ep;
                 // A hotkey acquired during pacing may open a host menu.
+                if (g_pausa_pedida) {
+                    g_pausa_pedida = 0;
+                    pausa_host_loop();
+                }
                 if (savestate_menu_open) savestate_menu_host_pause_loop();
                 if (psx_rewind_is_open()) rewind_host_pause_loop();
                 psx_local_mouse_begin(sdl_window, local_mouse_live(override));
