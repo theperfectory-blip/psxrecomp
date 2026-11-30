@@ -11,6 +11,14 @@
 #include <stdio.h>
 #include <string.h>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <psapi.h>
+#endif
+
 #if defined(RECOMP_LAUNCHER)
 #define HOST_OSD_VISUAL 1
 #else
@@ -146,6 +154,21 @@ static int      s_vol_dirty = 1;
 static int      s_needs_clear;
 /* pausa1: aviso «PAUSA» independiente del gate RECOMP_LAUNCHER. */
 static int      s_pause_active;
+/* hud1: siempre visible al arrancar, también en builds sin recomp-ui. */
+static int      s_hud_active = 1;
+static char     s_hud_msg[OSD_MAX_CHARS] = "0 FPS | peor 0 ms | RAM 0 MB";
+static Uint64   s_hud_last_present;
+static Uint64   s_hud_last_rate;
+static Uint64   s_hud_last_worst;
+static Uint64   s_hud_worst_ticks;
+static unsigned s_hud_present_count;
+static unsigned s_hud_fps;
+static unsigned s_hud_worst_ms;
+static unsigned s_hud_ram_mb;
+#ifdef _WIN32
+static HMODULE s_hud_psapi;
+static BOOL (WINAPI *s_hud_get_memory)(HANDLE, PPROCESS_MEMORY_COUNTERS, DWORD);
+#endif
 
 #define OSD_IMG_W  ((OSD_PAD_X * 2 + OSD_MAX_CHARS * OSD_GLYPH_W) * OSD_SCALE)
 #define OSD_IMG_H  ((OSD_PAD_Y * 2 + OSD_GLYPH_H * 3) * OSD_SCALE)
@@ -222,7 +245,8 @@ static void rasterize_text(const char *msg) {
     if (s_img_h > OSD_IMG_H) s_img_h = OSD_IMG_H;
 
     for (int i = 0; i < s_img_w * s_img_h; i++)
-        s_img[i] = 0xFF202020u;
+        /* hud1: fondo oscuro semitransparente; el texto sigue opaco. */
+        s_img[i] = 0xB0202020u;
 
     int ci=0,line=0;
     for (const char *p=msg;*p && line<3;++p) {
@@ -364,6 +388,35 @@ void host_osd_set_pause(int on) {
     s_needs_clear = 1;
 }
 
+/* hud1: memoria residente del proceso; la llamada solo ocurre cada 0,5 s.
+ * La función se resuelve en tiempo de ejecución para no sumar una biblioteca. */
+static void hud_sample_memory(void) {
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS counters;
+    if (!s_hud_get_memory) {
+        if (!s_hud_psapi) s_hud_psapi = LoadLibraryA("psapi.dll");
+        if (s_hud_psapi)
+            s_hud_get_memory = (BOOL (WINAPI *)(HANDLE, PPROCESS_MEMORY_COUNTERS, DWORD))
+                GetProcAddress(s_hud_psapi, "GetProcessMemoryInfo");
+    }
+    memset(&counters, 0, sizeof(counters));
+    counters.cb = sizeof(counters);
+    if (s_hud_get_memory &&
+        s_hud_get_memory(GetCurrentProcess(), &counters, sizeof(counters)))
+        s_hud_ram_mb = (unsigned)(counters.WorkingSetSize / (1024u * 1024u));
+#endif
+}
+
+void host_osd_set_hud_visible(int on) {
+    on = on ? 1 : 0;
+    if (s_hud_active == on) return;
+    s_hud_active = on;
+    s_img_dirty = 1;
+    s_needs_clear = 1;
+}
+
+int host_osd_hud_is_visible(void) { return s_hud_active; }
+
 void host_osd_set_status(const char *msg) {
 #if !HOST_OSD_VISUAL
     (void)msg;
@@ -433,9 +486,9 @@ int host_osd_needs_present(void) {
     if (psx_rewind_needs_present()) return 1;
     if (psx_savestate_menu_needs_present()) return 1;
 #if !HOST_OSD_VISUAL
-    return s_pause_active || s_needs_clear;
+    return s_pause_active || s_hud_active || s_needs_clear;
 #else
-    if (s_pause_active) return 1;
+    if (s_pause_active || s_hud_active) return 1;
     if (msg_visible() || s_status_active || s_diagnostic_active || vol_visible()) return 1;
     return s_needs_clear;
 #endif
@@ -447,7 +500,8 @@ int host_osd_image(const uint32_t **pixels, int *w, int *h) {
 #else
     const int show_msg = 0;
 #endif
-    if (!show_msg && !s_status_active && !s_diagnostic_active && !s_pause_active) {
+    if (!show_msg && !s_status_active && !s_diagnostic_active &&
+        !s_pause_active && !s_hud_active) {
         if (pixels) *pixels = NULL;
         if (w) *w = 0;
         if (h) *h = 0;
@@ -458,9 +512,13 @@ int host_osd_image(const uint32_t **pixels, int *w, int *h) {
         /* pausa1: la pausa manda sobre el status (p. ej. el lector de FPS). */
         const char *main = s_pause_active ? "PAUSA"
                          : (show_msg ? s_msg : (s_status_active ? s_status_msg : ""));
-        snprintf(text,sizeof text,"%s%s%s%s%s",main,
-            main[0] && s_diagnostic_msg[0][0]?"\n":"",s_diagnostic_msg[0],
-            (main[0] || s_diagnostic_msg[0][0]) && s_diagnostic_msg[1][0]?"\n":"",
+        const char *hud = s_hud_active ? s_hud_msg : "";
+        snprintf(text,sizeof text,"%s%s%s%s%s%s%s",main,
+            main[0] && hud[0] ? "\n" : "", hud,
+            (main[0] || hud[0]) && s_diagnostic_msg[0][0] ? "\n" : "",
+            s_diagnostic_msg[0],
+            (main[0] || hud[0] || s_diagnostic_msg[0][0]) &&
+                s_diagnostic_msg[1][0] ? "\n" : "",
             s_diagnostic_msg[1]);
         rasterize_text(text);s_status_dirty=s_diagnostic_dirty=0;
     }
@@ -492,6 +550,40 @@ int host_osd_volume_image(const uint32_t **pixels, int *w, int *h) {
 }
 
 void host_osd_present_done(void) {
+    /* hud1: cada llamada corresponde a un present del anfitrión. El conteo y
+     * el reloj cuestan muy poco; memoria y formato se actualizan cada 0,5 s. */
+    {
+        const Uint64 now = SDL_GetPerformanceCounter();
+        const Uint64 freq = SDL_GetPerformanceFrequency();
+        if (freq) {
+            if (s_hud_last_present && now >= s_hud_last_present) {
+                const Uint64 delta = now - s_hud_last_present;
+                if (delta > s_hud_worst_ticks) s_hud_worst_ticks = delta;
+                ++s_hud_present_count;
+            } else {
+                s_hud_last_rate = now;
+                s_hud_last_worst = now;
+            }
+            s_hud_last_present = now;
+            if (s_hud_last_rate && now - s_hud_last_rate >= freq / 2) {
+                const Uint64 elapsed = now - s_hud_last_rate;
+                s_hud_fps = elapsed
+                    ? (unsigned)((Uint64)s_hud_present_count * freq / elapsed) : 0;
+                s_hud_present_count = 0;
+                s_hud_last_rate = now;
+                hud_sample_memory();
+                if (s_hud_last_worst && now - s_hud_last_worst >= freq) {
+                    s_hud_worst_ms = (unsigned)(s_hud_worst_ticks * 1000u / freq);
+                    s_hud_worst_ticks = 0;
+                    s_hud_last_worst = now;
+                }
+                snprintf(s_hud_msg, sizeof(s_hud_msg),
+                         "%u FPS | peor %u ms | RAM %u MB",
+                         s_hud_fps, s_hud_worst_ms, s_hud_ram_mb);
+                s_img_dirty = 1;
+            }
+        }
+    }
 #if !HOST_OSD_VISUAL
     /* pausa1: sin OSD normal solo existe el aviso de pausa; al quitarlo, un
      * fotograma de limpieza y se vuelve a poder saltar presents idénticos. */

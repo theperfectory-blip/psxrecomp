@@ -126,6 +126,7 @@ void         psx_keybinds_save(void);
  * [hotkeys] pausa = Space). Default Space; "None" la deja sin tecla (la tecla
  * Pause/Inter del teclado sigue valiendo siempre, la añade el runtime). */
 SDL_Scancode psx_keybinds_hotkey_pause(void);
+SDL_Scancode psx_keybinds_hotkey_hud(void);
 
 #ifdef __cplusplus
 }

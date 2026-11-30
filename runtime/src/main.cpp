@@ -8096,6 +8096,13 @@ static int pausa_tecla_coincide(int key, int scancode, int mod) {
     return sc != SDL_SCANCODE_UNKNOWN && scancode == (int)sc;
 }
 
+/* hud1: atajo independiente del mando, configurable en [hotkeys] hud. */
+static int hud_tecla_coincide(int scancode, int mod) {
+    if (mod & (KMOD_CTRL | KMOD_ALT | KMOD_GUI)) return 0;
+    const SDL_Scancode sc = psx_keybinds_hotkey_hud();
+    return sc != SDL_SCANCODE_UNKNOWN && scancode == (int)sc;
+}
+
 /* pausa1: silencia la salida mientras dure la pausa. Se para el dispositivo
  * (deja de consumir), se tira lo encolado y se vacía el puente DRC: al
  * reanudar no queda sonido viejo pegado. */
@@ -8345,6 +8352,11 @@ static bool drain_host_events() {
             if (key == SDLK_ESCAPE && psx_netplay_active()) {
                 netplay_soft_exit("netplay_escape");
                 return false;
+            }
+            /* hud1: F5 por defecto; se consume para que no llegue al mando. */
+            if (!key_repeat && hud_tecla_coincide((int)scancode, (int)mod)) {
+                host_osd_set_hud_visible(!host_osd_hud_is_visible());
+                continue;
             }
 #ifndef PSX_NO_DEBUG_TOOLS
             /* Debug-tools builds: live rendering A/B keys 0-9 (consumed). */

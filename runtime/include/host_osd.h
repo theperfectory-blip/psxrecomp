@@ -26,6 +26,9 @@ void host_osd_set_status(const char *msg);
  * dibuja también en builds sin RECOMP_LAUNCHER (el OSD visual normal está
  * apagado ahí). 1 = mostrar, 0 = quitar. */
 void host_osd_set_pause(int on);
+/* hud1: indicador del anfitrión, visible desde el arranque. */
+void host_osd_set_hud_visible(int on);
+int  host_osd_hud_is_visible(void);
 /* Independent diagnostic rows; NULL/empty clears a row. Host presentation
  * only, retaining runtime toasts/status and leaving guest VRAM untouched. */
 void host_osd_set_diagnostics(const char *first, const char *second);

@@ -86,6 +86,9 @@ static PsxKeyBinds       s_alt_binds;
  * Space por defecto; en el teclado tambien vale Pause/Inter, que el runtime
  * acepta siempre ademas de este valor. */
 static SDL_Scancode      s_hotkey_pause = SDL_SCANCODE_SPACE;
+/* hud1: tecla libre frente a F6 (scanlines), F7 (savestates), F8
+ * (rebobinado), F9 (avance rápido) y F10-F12 (ajustes de imagen). */
+static SDL_Scancode      s_hotkey_hud = SDL_SCANCODE_F5;
 
 typedef struct {
     const char *name;   /* ini key */
@@ -277,7 +280,10 @@ static void write_ini(const char *path) {
         "# pausa1: congela/reanuda el juego en cualquier pantalla.\n"
         "# Ademas de esta tecla, la tecla Pause/Inter del teclado siempre vale.\n"
         "# \"None\" deja solo la tecla Pause/Inter.\n"
-        "pausa = %s\n\n", scancode_to_name(s_hotkey_pause));
+        "pausa = %s\n"
+        "# hud1: mostrar u ocultar FPS y memoria.\n"
+        "hud = %s\n\n", scancode_to_name(s_hotkey_pause),
+        scancode_to_name(s_hotkey_hud));
     fclose(f);
     printf("[Keybinds] Wrote %s\n", path);
 }
@@ -339,6 +345,11 @@ static void load_ini(const char *path) {
                     !name_eq_ci(val, "none") && !name_eq_ci(val, ""))
                     fprintf(stderr, "[Keybinds] pausa: tecla desconocida '%s'\n",
                             val);
+            } else if (!strcmp(key, "hud")) {
+                s_hotkey_hud = name_to_scancode(val);
+                if (s_hotkey_hud == SDL_SCANCODE_UNKNOWN &&
+                    !name_eq_ci(val, "none") && !name_eq_ci(val, ""))
+                    fprintf(stderr, "[Keybinds] hud: tecla desconocida '%s'\n", val);
             }
             continue;
         }
@@ -374,6 +385,7 @@ void psx_keybinds_init(const char *exe_path) {
 const PsxKeyBinds *psx_keybinds_get(void) { return &s_binds; }
 
 SDL_Scancode psx_keybinds_hotkey_pause(void) { return s_hotkey_pause; }
+SDL_Scancode psx_keybinds_hotkey_hud(void) { return s_hotkey_hud; }
 
 static const PsxPlayerBinds *player_binds_c(int player) {
     if (player < 1 || player > PSXKB_MAX_PLAYERS) return &s_binds.player[0];
