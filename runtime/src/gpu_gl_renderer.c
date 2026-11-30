@@ -9027,11 +9027,15 @@ static void gl_draw_osd_image(const uint32_t *px, int ow, int oh,
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_STENCIL_TEST);
     glDisable(GL_DEPTH_TEST);
-    /* host_osd bakes opaque panels (A=0xFF). Do not blend — PSX mode-2
-     * REVERSE_SUBTRACT left armed across FMV present made toasts solid black. */
+    /* Reset blending before host overlays: PSX mode-2 REVERSE_SUBTRACT can
+     * remain armed across FMV presents. The HUD panel uses alpha, while its
+     * glyphs and the other overlays remain opaque. */
     glDisable(GL_BLEND);
     if (p_glBlendEquationSeparate)
         p_glBlendEquationSeparate(PSXGL_FUNC_ADD, PSXGL_FUNC_ADD);
+    if (p_glBlendFuncSeparate)
+        p_glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA,
+                              GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     /* GL viewport origin is bottom-left. */
     glViewport(vx, wh - vy - dh, dw, dh);
     p_glUseProgram(s_present_prog);
@@ -9045,7 +9049,9 @@ static void gl_draw_osd_image(const uint32_t *px, int ow, int oh,
     p_glUniform4f(s_present_uUvRect, 0.f, 0.f, 1.f, 1.f);
     {
         p_glBindVertexArray(s_present_vao);
+        glEnable(GL_BLEND);
         glDrawArrays(GL_TRIANGLES, 0, 3);
+        glDisable(GL_BLEND);
         p_glBindVertexArray(0);
     }
     p_glUseProgram(0);
