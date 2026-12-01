@@ -8522,6 +8522,8 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
     int override = -1;
     int override_p2 = -1;
 #endif
+    /* hud2: s_frame_count avanzó exactamente un VBlank en ambas rutas. */
+    host_osd_note_game_frame(s_presentation_fast_forward);
 
     psx_local_mouse_begin(sdl_window, local_mouse_live(override));
     {

@@ -29,6 +29,8 @@ void host_osd_set_pause(int on);
 /* hud1: indicador del anfitrión, visible desde el arranque. */
 void host_osd_set_hud_visible(int on);
 int  host_osd_hud_is_visible(void);
+/* hud2: contar VBlank emulados y marcar los que avanzan con turbo. */
+void host_osd_note_game_frame(int fast_forward);
 /* Independent diagnostic rows; NULL/empty clears a row. Host presentation
  * only, retaining runtime toasts/status and leaving guest VRAM untouched. */
 void host_osd_set_diagnostics(const char *first, const char *second);

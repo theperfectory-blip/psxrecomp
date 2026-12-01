@@ -156,7 +156,7 @@ static int      s_needs_clear;
 static int      s_pause_active;
 /* hud1: siempre visible al arrancar, también en builds sin recomp-ui. */
 static int      s_hud_active = 1;
-static char     s_hud_msg[OSD_MAX_CHARS] = "0 FPS | peor 0 ms | RAM 0 MB";
+static char     s_hud_msg[3 * OSD_MAX_CHARS] = "0 FPS (peor 0 ms) | juego x0,0 (0/s)\nCPU 0 % | RAM 0 MB";
 static Uint64   s_hud_last_present;
 static Uint64   s_hud_last_rate;
 static Uint64   s_hud_last_worst;
@@ -165,9 +165,18 @@ static unsigned s_hud_present_count;
 static unsigned s_hud_fps;
 static unsigned s_hud_worst_ms;
 static unsigned s_hud_ram_mb;
+static Uint64   s_hud_game_frames;
+static Uint64   s_hud_game_frames_sampled;
+static int      s_hud_fast_forward;
+static unsigned s_hud_game_speed_tenths;
+static unsigned s_hud_game_fps;
+static unsigned s_hud_cpu_pct;
 #ifdef _WIN32
 static HMODULE s_hud_psapi;
 static BOOL (WINAPI *s_hud_get_memory)(HANDLE, PPROCESS_MEMORY_COUNTERS, DWORD);
+static Uint64 s_hud_cpu_last_ticks;
+static Uint64 s_hud_cpu_last_process;
+static unsigned s_hud_cpu_count;
 #endif
 
 #define OSD_IMG_W  ((OSD_PAD_X * 2 + OSD_MAX_CHARS * OSD_GLYPH_W) * OSD_SCALE)
@@ -417,6 +426,50 @@ void host_osd_set_hud_visible(int on) {
 
 int host_osd_hud_is_visible(void) { return s_hud_active; }
 
+/* hud2: una llamada por VBlank completado; el coste por fotograma son dos
+ * incrementos enteros, sin llamadas al sistema. */
+void host_osd_note_game_frame(int fast_forward) {
+    ++s_hud_game_frames;
+    if (fast_forward) s_hud_fast_forward = 1;
+}
+
+/* hud2: GetProcessTimes se consulta junto con RAM, cada ~0,5 s. */
+static void hud_sample_cpu(Uint64 now, Uint64 frequency) {
+#ifdef _WIN32
+    FILETIME creation, exit_time, kernel, user;
+    ULARGE_INTEGER process_time;
+    SYSTEM_INFO system_info;
+    if (!s_hud_cpu_count) {
+        GetSystemInfo(&system_info);
+        s_hud_cpu_count = system_info.dwNumberOfProcessors;
+        if (!s_hud_cpu_count) s_hud_cpu_count = 1;
+    }
+    if (!GetProcessTimes(GetCurrentProcess(), &creation, &exit_time, &kernel, &user))
+        return;
+    process_time.LowPart = kernel.dwLowDateTime;
+    process_time.HighPart = kernel.dwHighDateTime;
+    process_time.QuadPart += ((Uint64)user.dwHighDateTime << 32) | user.dwLowDateTime;
+    if (s_hud_cpu_last_ticks && now > s_hud_cpu_last_ticks &&
+        process_time.QuadPart >= s_hud_cpu_last_process) {
+        const Uint64 elapsed = now - s_hud_cpu_last_ticks;
+        const Uint64 process_delta = process_time.QuadPart - s_hud_cpu_last_process;
+        const double wall_100ns = (double)elapsed * 10000000.0 / (double)frequency;
+        if (wall_100ns > 0.0) {
+            double pct = 100.0 * (double)process_delta /
+                         (wall_100ns * (double)s_hud_cpu_count);
+            if (pct < 0.0) pct = 0.0;
+            if (pct > 100.0) pct = 100.0;
+            s_hud_cpu_pct = (unsigned)(pct + 0.5);
+        }
+    }
+    s_hud_cpu_last_ticks = now;
+    s_hud_cpu_last_process = process_time.QuadPart;
+#else
+    (void)now;
+    (void)frequency;
+#endif
+}
+
 void host_osd_set_status(const char *msg) {
 #if !HOST_OSD_VISUAL
     (void)msg;
@@ -572,14 +625,24 @@ void host_osd_present_done(void) {
                 s_hud_present_count = 0;
                 s_hud_last_rate = now;
                 hud_sample_memory();
+                hud_sample_cpu(now, freq);
+                s_hud_game_fps = (unsigned)((s_hud_game_frames -
+                    s_hud_game_frames_sampled) * freq / elapsed);
+                s_hud_game_frames_sampled = s_hud_game_frames;
+                s_hud_game_speed_tenths =
+                    (unsigned)((double)s_hud_game_fps * 10.0 / 59.94 + 0.5);
                 if (s_hud_last_worst && now - s_hud_last_worst >= freq) {
                     s_hud_worst_ms = (unsigned)(s_hud_worst_ticks * 1000u / freq);
                     s_hud_worst_ticks = 0;
                     s_hud_last_worst = now;
                 }
                 snprintf(s_hud_msg, sizeof(s_hud_msg),
-                         "%u FPS | peor %u ms | RAM %u MB",
-                         s_hud_fps, s_hud_worst_ms, s_hud_ram_mb);
+                         "%u FPS (peor %u ms) | juego x%u,%u%s (%u/s)\nCPU %u %% | RAM %u MB",
+                         s_hud_fps, s_hud_worst_ms, s_hud_game_speed_tenths / 10,
+                         s_hud_game_speed_tenths % 10,
+                         s_hud_fast_forward ? " >>" : "", s_hud_game_fps,
+                         s_hud_cpu_pct, s_hud_ram_mb);
+                s_hud_fast_forward = 0;
                 s_img_dirty = 1;
             }
         }
