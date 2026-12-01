@@ -156,7 +156,7 @@ static int      s_needs_clear;
 static int      s_pause_active;
 /* hud1: siempre visible al arrancar, también en builds sin recomp-ui. */
 static int      s_hud_active = 1;
-static char     s_hud_msg[3 * OSD_MAX_CHARS] = "0 FPS (peor 0 ms) | juego x0,0 (0/s)\nCPU 0 % | RAM 0 MB";
+static char     s_hud_msg[3 * OSD_MAX_CHARS] = "0 FPS (peor 0 ms) | juego 0 % (0/s)\nCPU 0 % | RAM 0 MB";
 static Uint64   s_hud_last_present;
 static Uint64   s_hud_last_rate;
 static Uint64   s_hud_last_worst;
@@ -630,16 +630,15 @@ void host_osd_present_done(void) {
                     s_hud_game_frames_sampled) * freq / elapsed);
                 s_hud_game_frames_sampled = s_hud_game_frames;
                 s_hud_game_speed_tenths =
-                    (unsigned)((double)s_hud_game_fps * 10.0 / 59.94 + 0.5);
+                    (unsigned)((double)s_hud_game_fps * 100.0 / 59.94 + 0.5);
                 if (s_hud_last_worst && now - s_hud_last_worst >= freq) {
                     s_hud_worst_ms = (unsigned)(s_hud_worst_ticks * 1000u / freq);
                     s_hud_worst_ticks = 0;
                     s_hud_last_worst = now;
                 }
                 snprintf(s_hud_msg, sizeof(s_hud_msg),
-                         "%u FPS (peor %u ms) | juego x%u,%u%s (%u/s)\nCPU %u %% | RAM %u MB",
-                         s_hud_fps, s_hud_worst_ms, s_hud_game_speed_tenths / 10,
-                         s_hud_game_speed_tenths % 10,
+                         "%u FPS (peor %u ms) | juego %u %%%s (%u/s)\nCPU %u %% | RAM %u MB",
+                         s_hud_fps, s_hud_worst_ms, s_hud_game_speed_tenths,
                          s_hud_fast_forward ? " >>" : "", s_hud_game_fps,
                          s_hud_cpu_pct, s_hud_ram_mb);
                 s_hud_fast_forward = 0;
