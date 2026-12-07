@@ -2857,16 +2857,26 @@ static inline void retprobe_observe(uint32_t block_leader_phys)
 #define FNPROBE_CAP      32768
 #endif
 #define FNPROBE_PHYS_WORDS (0x200000u >> 2)
-#define FNPROBE_SNAP_ENT   13
+#define FNPROBE_SNAP_ENT   26
+#define FNPROBE_SNAP1_ENT  13
 #define FNPROBE_SNAP_BYTES (24 * FNPROBE_SNAP_ENT)
+#define FNPROBE_SNAP1_BYTES (24 * FNPROBE_SNAP1_ENT)
 typedef struct {
     uint64_t seq;
-    uint32_t fn, ret, frame, v0, a0, a1, a2, a3;
-    uint32_t ram[RETPROBE_MAX_RAM];
+    uint32_t fn, ret, frame, v0, a0, a1, a2, a3, a4, a5;
+    uint32_t ram[PSX_FNPROBE_MAX_RAM];
+    uint32_t scratch[PSX_FNPROBE_SCRATCH];
+    uint32_t balon_vy, balon_vel;
+    uint8_t  fmt, tiene_antes;
     uint8_t  snap[FNPROBE_SNAP_BYTES];   /* 24 entidades (balon = 0), si snap=1 */
+    uint8_t  antes[FNPROBE_SNAP_BYTES];  /* foto de la entrada, solo si antes=1 */
 } FnProbeRec;
 static int s_fnp_snap = 0;
-/* Foto de las 24 entidades: x,y,z (s16), id, lado, modo, submodo, o383, o388, botones (u8). */
+static int s_fnp_fmt = 2;
+/* Foto de las 24 entidades. Los 13 primeros bytes son el formato viejo
+ * (x,y,z s16; id, lado, modo, submodo, o17f, o184, botones); el fmt 2 añade
+ * anim u16, dir s8, ang s8, accion u8, destino_x/z s16, obj_x s16,
+ * objetivo_id s8 y marca_id u8 (anchos de analisis\simbolos\estructuras.h). */
 static void fnprobe_snapshot(uint8_t *out)
 {
     for (int k = 0; k < 24; k++) {
@@ -2882,12 +2892,23 @@ static void fnprobe_snapshot(uint8_t *out)
         o[10] = psx_read_byte(b + 0x17Fu);
         o[11] = psx_read_byte(b + 0x184u);
         o[12] = psx_read_byte(b + 0x36Au);
+        o[13] = psx_read_byte(b + 0x320u); o[14] = psx_read_byte(b + 0x321u);
+        o[15] = psx_read_byte(b + 0x33Au);
+        o[16] = psx_read_byte(b + 0x33Du);
+        o[17] = psx_read_byte(b + 0x347u);
+        o[18] = psx_read_byte(b + 0x35Au); o[19] = psx_read_byte(b + 0x35Bu);
+        o[20] = psx_read_byte(b + 0x35Cu); o[21] = psx_read_byte(b + 0x35Du);
+        o[22] = psx_read_byte(b + 0x364u); o[23] = psx_read_byte(b + 0x365u);
+        o[24] = psx_read_byte(b + 0x37Cu);
+        o[25] = psx_read_byte(b + 0x37Du);
     }
 }
 
 typedef struct {
-    uint32_t fi, ra, a0, a1, a2, a3, frame;
+    uint32_t fi, ra, a0, a1, a2, a3, a4, a5, frame;
+    uint8_t  antes[FNPROBE_SNAP_BYTES];
 } FnProbePend;
+
 /* e1n4: with the debug tools OFF the arm flag still has to be readable from
  * the generated code's block hook (cpu_state.h), so in the volunteer-only
  * build it is a normal global instead of a file-static. The debug build keeps
@@ -2902,14 +2923,17 @@ static volatile int s_fnp_armed = 0;
 static int          s_fnp_nfns = 0;
 static uint32_t     s_fnp_fn[FNPROBE_MAX_FNS];
 static uint32_t     s_fnp_counts[FNPROBE_MAX_FNS];
+static uint8_t      s_fnp_antes[FNPROBE_MAX_FNS];
+static uint32_t     s_fnp_ramrel_fn[FNPROBE_MAX_FNS][PSX_FNPROBE_MAX_REL];
+static uint8_t      s_fnp_ramrel_fn_n[FNPROBE_MAX_FNS];
 static int          s_fnp_nram = 0, s_fnp_nramrel = 0;
-static uint32_t     s_fnp_ram[RETPROBE_MAX_RAM], s_fnp_ramrel[RETPROBE_MAX_RAM];
+static uint32_t     s_fnp_ram[PSX_FNPROBE_MAX_ABS], s_fnp_ramrel[PSX_FNPROBE_MAX_REL];
 static uint64_t     s_fnp_seq = 0, s_fnp_max = FNPROBE_CAP;
 static int          s_fnp_npend = 0;
 static FnProbePend  s_fnp_pend[FNPROBE_PENDING];
 static uint8_t      s_fnp_entry_mark[FNPROBE_PHYS_WORDS];
 static uint16_t     s_fnp_ra_mark[FNPROBE_PHYS_WORDS];
-static FnProbeRec  *s_fnp_ring = NULL;   /* diag2: lazy 12 MiB ring */
+static FnProbeRec  *s_fnp_ring = NULL;   /* diag2: lazy ring (~45 MiB en la build-diag) */
 
 static inline void fnprobe_observe(uint32_t phys)
 {
@@ -2936,13 +2960,39 @@ static inline void fnprobe_observe(uint32_t phys)
                 r->frame = p.frame;
                 r->v0    = cpu->gpr[2];
                 r->a0 = p.a0; r->a1 = p.a1; r->a2 = p.a2; r->a3 = p.a3;
-                if (s_fnp_snap) fnprobe_snapshot(r->snap);
-                for (int k = 0; k < RETPROBE_MAX_RAM; k++) r->ram[k] = 0u;
+                r->a4 = p.a4; r->a5 = p.a5;
+                r->fmt = (uint8_t)(s_fnp_fmt == 1 ? 1 : 2);
+                r->tiene_antes = 0;
+                if (s_fnp_snap) {
+                    fnprobe_snapshot(r->snap);
+                    if (s_fnp_antes[p.fi]) {
+                        memcpy(r->antes, p.antes, FNPROBE_SNAP_BYTES);
+                        r->tiene_antes = 1;
+                    }
+                }
+                for (int k = 0; k < PSX_FNPROBE_MAX_RAM; k++) r->ram[k] = 0u;
                 for (int k = 0; k < s_fnp_nram; k++)
                     r->ram[k] = psx_read_word(s_fnp_ram[k]);
-                for (int k = 0; k < s_fnp_nramrel; k++)
-                    r->ram[s_fnp_nram + k] =
-                        psx_read_word((p.a0 + s_fnp_ramrel[k]) & 0x1FFFFFFFu);
+                {
+                    const uint32_t *rel = s_fnp_ramrel;
+                    int nrel = s_fnp_nramrel;
+                    if (s_fnp_ramrel_fn_n[p.fi]) {
+                        rel = s_fnp_ramrel_fn[p.fi];
+                        nrel = s_fnp_ramrel_fn_n[p.fi];
+                    }
+                    for (int k = 0; k < nrel && s_fnp_nram + k < PSX_FNPROBE_MAX_RAM; k++)
+                        r->ram[s_fnp_nram + k] =
+                            psx_read_word((p.a0 + rel[k]) & 0x1FFFFFFFu);
+                }
+                {
+                    static const uint32_t scr[PSX_FNPROBE_SCRATCH] = {
+                        0x1F800054u, 0x1F800084u, 0x1F8000ECu, 0x1F8000F0u
+                    };
+                    for (int k = 0; k < PSX_FNPROBE_SCRATCH; k++)
+                        r->scratch[k] = psx_read_word(scr[k]);
+                }
+                r->balon_vy  = psx_read_word(0x00075928u + 0x0Cu);
+                r->balon_vel = psx_read_word(0x00075928u + 0x330u);
             }
             break;
         }
@@ -2957,7 +3007,11 @@ static inline void fnprobe_observe(uint32_t phys)
                 p->fi = (uint32_t)i; p->ra = ra;
                 p->a0 = cpu->gpr[4]; p->a1 = cpu->gpr[5];
                 p->a2 = cpu->gpr[6]; p->a3 = cpu->gpr[7];
+                /* 5.o y 6.o argumento al entrar: palabras en sp+0x10 y sp+0x14. */
+                p->a4 = psx_read_word((cpu->gpr[29] + 0x10u) & 0x1FFFFFFFu);
+                p->a5 = psx_read_word((cpu->gpr[29] + 0x14u) & 0x1FFFFFFFu);
                 p->frame = (uint32_t)s_frame_count;
+                if (s_fnp_snap && s_fnp_antes[i]) fnprobe_snapshot(p->antes);
                 s_fnp_ra_mark[ra >> 2]++;
             }
             break;
@@ -2971,7 +3025,9 @@ static inline void fnprobe_observe(uint32_t phys)
  * branch in fnprobe_observe(). */
 static int fnprobe_arm_core(const uint32_t *fns, int nfns, uint32_t max_recs,
                             const uint32_t *ram, int nram,
-                            const uint32_t *ramrel, int nramrel, int snap)
+                            const uint32_t *ramrel, int nramrel, int snap,
+                            int fmt, const uint8_t *antes,
+                            const uint32_t *ramrel_fn, const uint8_t *ramrel_fn_n)
 {
     FNP_ARMED = 0;
     s_fnp_seq = 0;
@@ -2984,19 +3040,28 @@ static int fnprobe_arm_core(const uint32_t *fns, int nfns, uint32_t max_recs,
     for (int i = 0; i < nfns; i++) {
         s_fnp_fn[i] = fns[i] & 0x1FFFFFFFu;   /* same mask as retprobe_parse_list */
         s_fnp_counts[i] = 0;
+        s_fnp_antes[i] = (uint8_t)((antes && antes[i]) ? 1 : 0);
+        s_fnp_ramrel_fn_n[i] = 0;
+        if (ramrel_fn && ramrel_fn_n) {
+            int n = ramrel_fn_n[i];
+            if (n > PSX_FNPROBE_MAX_REL) n = PSX_FNPROBE_MAX_REL;
+            for (int k = 0; k < n; k++)
+                s_fnp_ramrel_fn[i][k] = ramrel_fn[i * PSX_FNPROBE_MAX_REL + k] & 0x1FFFFFFFu;
+            s_fnp_ramrel_fn_n[i] = (uint8_t)n;
+        }
         if (s_fnp_fn[i] < 0x200000u) s_fnp_entry_mark[s_fnp_fn[i] >> 2] = 1;
     }
     s_fnp_nfns = nfns;
+    s_fnp_fmt = (fmt == 1) ? 1 : 2;
     s_fnp_nram = 0;
     s_fnp_nramrel = 0;
     if (ram && nram > 0) {
-        if (nram > RETPROBE_MAX_RAM) nram = RETPROBE_MAX_RAM;
+        if (nram > PSX_FNPROBE_MAX_ABS) nram = PSX_FNPROBE_MAX_ABS;
         for (int i = 0; i < nram; i++) s_fnp_ram[i] = ram[i] & 0x1FFFFFFFu;
         s_fnp_nram = nram;
     }
     if (ramrel && nramrel > 0) {
-        if (nramrel > RETPROBE_MAX_RAM - s_fnp_nram)
-            nramrel = RETPROBE_MAX_RAM - s_fnp_nram;
+        if (nramrel > PSX_FNPROBE_MAX_REL) nramrel = PSX_FNPROBE_MAX_REL;
         for (int i = 0; i < nramrel; i++) s_fnp_ramrel[i] = ramrel[i] & 0x1FFFFFFFu;
         s_fnp_nramrel = nramrel;
     }
@@ -3013,7 +3078,19 @@ int debug_server_fnprobe_start(const uint32_t *fns, int nfns, uint32_t max_recs,
                                const uint32_t *ram, int nram,
                                const uint32_t *ramrel, int nramrel, int snap)
 {
-    return fnprobe_arm_core(fns, nfns, max_recs, ram, nram, ramrel, nramrel, snap);
+    return fnprobe_arm_core(fns, nfns, max_recs, ram, nram, ramrel, nramrel, snap,
+                            2, NULL, NULL, NULL);
+}
+
+int debug_server_fnprobe_start_fmt2(const uint32_t *fns, int nfns, uint32_t max_recs,
+                                    const uint32_t *ram, int nram,
+                                    const uint32_t *ramrel, int nramrel, int snap,
+                                    const uint8_t *antes,
+                                    const uint32_t *ramrel_fn,
+                                    const uint8_t *ramrel_fn_n)
+{
+    return fnprobe_arm_core(fns, nfns, max_recs, ram, nram, ramrel, nramrel, snap,
+                            2, antes, ramrel_fn, ramrel_fn_n);
 }
 
 void debug_server_fnprobe_stop(void)
@@ -3058,9 +3135,16 @@ int debug_server_fnprobe_copy_samples(uint64_t since, PsxFnProbeSample *out,
         o->frame = r->frame;
         o->v0    = r->v0;
         o->a0    = r->a0; o->a1 = r->a1; o->a2 = r->a2; o->a3 = r->a3;
+        o->a4 = r->a4; o->a5 = r->a5;
         for (int k = 0; k < PSX_FNPROBE_MAX_RAM; k++)
             o->ram[k] = k < RETPROBE_MAX_RAM ? r->ram[k] : 0u;
+        for (int k = 0; k < PSX_FNPROBE_SCRATCH; k++) o->scratch[k] = r->scratch[k];
+        o->balon_vy = r->balon_vy;
+        o->balon_vel = r->balon_vel;
+        o->fmt = r->fmt;
+        o->tiene_antes = r->tiene_antes;
         memcpy(o->snap, r->snap, PSX_FNPROBE_SNAP_BYTES);
+        memcpy(o->antes, r->antes, PSX_FNPROBE_ANTES_BYTES);
     }
     return n;
 }
@@ -12289,28 +12373,54 @@ static void handle_retprobe_disarm(int id, const char *json)
 
 static void handle_fnprobe_arm(int id, const char *json)
 {
-    char fns[1024], ram[256], ramrel[256];
+    char fns[1024], ram[256], ramrel[256], antes_s[512], rrfn_s[8192];
     uint32_t tmp[FNPROBE_MAX_FNS];
     uint32_t ramv[RETPROBE_MAX_RAM], ramrelv[RETPROBE_MAX_RAM];
-    int nfns = 0, nram = 0, nramrel = 0;
+    uint32_t rrfn[FNPROBE_MAX_FNS * PSX_FNPROBE_MAX_REL];
+    uint8_t  rrfn_n[FNPROBE_MAX_FNS], antesv[FNPROBE_MAX_FNS];
+    uint32_t antes_tmp[FNPROBE_MAX_FNS];
+    int nfns = 0, nram = 0, nramrel = 0, nantes = 0;
+    memset(antesv, 0, sizeof(antesv));
+    memset(rrfn_n, 0, sizeof(rrfn_n));
     if (json_get_str(json, "fns", fns, sizeof(fns)))
         nfns = retprobe_parse_list(fns, tmp, FNPROBE_MAX_FNS);
     if (json_get_str(json, "ram", ram, sizeof(ram)))
         nram = retprobe_parse_list(ram, ramv, RETPROBE_MAX_RAM);
     if (json_get_str(json, "ramrel", ramrel, sizeof(ramrel)))
         nramrel = retprobe_parse_list(ramrel, ramrelv, RETPROBE_MAX_RAM);
+    if (json_get_str(json, "antes", antes_s, sizeof(antes_s))) {
+        nantes = retprobe_parse_list(antes_s, antes_tmp, FNPROBE_MAX_FNS);
+        for (int i = 0; i < nantes && i < nfns; i++) antesv[i] = (uint8_t)(antes_tmp[i] != 0);
+    }
+    if (json_get_str(json, "ramrel_fn", rrfn_s, sizeof(rrfn_s))) {
+        const char *p = rrfn_s;
+        for (int i = 0; i < nfns; i++) {
+            const char *bar = strchr(p, '|');
+            size_t len = bar ? (size_t)(bar - p) : strlen(p);
+            char tok[256];
+            if (len >= sizeof(tok)) len = sizeof(tok) - 1;
+            memcpy(tok, p, len); tok[len] = 0;
+            rrfn_n[i] = (uint8_t)retprobe_parse_list(tok,
+                                          rrfn + (size_t)i * PSX_FNPROBE_MAX_REL,
+                                          PSX_FNPROBE_MAX_REL);
+            if (!bar) break;
+            p = bar + 1;
+        }
+    }
     int n = json_get_int(json, "n", FNPROBE_CAP);
     if (n < 1) n = 1;
     if (n > FNPROBE_CAP) n = FNPROBE_CAP;
     int snap = json_get_int(json, "snap", 0) != 0;
+    int fmt = json_get_int(json, "fmt", 2);
     if (nfns <= 0 || !fnprobe_arm_core(tmp, nfns, (uint32_t)n, ramv, nram,
-                                       ramrelv, nramrel, snap)) {
+                                       ramrelv, nramrel, snap, fmt, antesv,
+                                       rrfn, rrfn_n)) {
         send_err(id, "fnprobe_arm needs fns=0xA,0xB,...");
         return;
     }
     g_psx_diag_block = 1;   /* diag1: fnprobe rides the per-block observer */
-    send_fmt("{\"id\":%d,\"ok\":true,\"armed\":1,\"nfns\":%d,\"nram\":%d,\"nramrel\":%d,\"snap\":%d,\"max\":%d}",
-             id, s_fnp_nfns, s_fnp_nram, s_fnp_nramrel, s_fnp_snap, n);
+    send_fmt("{\"id\":%d,\"ok\":true,\"armed\":1,\"nfns\":%d,\"nram\":%d,\"nramrel\":%d,\"snap\":%d,\"fmt\":%d,\"max\":%d}",
+             id, s_fnp_nfns, s_fnp_nram, s_fnp_nramrel, s_fnp_snap, s_fnp_fmt, n);
 }
 
 static void handle_fnprobe_disarm(int id, const char *json)
@@ -12344,33 +12454,68 @@ static void handle_fnprobe_dump(int id, const char *json)
     int count = json_get_int(json, "count", 256);
     if (count < 1) count = 1;
     if (count > 1024) count = 1024;
+    int fmt = json_get_int(json, "fmt", s_fnp_fmt);
+    if (fmt != 1) fmt = 2;
     if (since < oldest) since = oldest;
-    size_t per = 480u + (s_fnp_snap ? 2u * FNPROBE_SNAP_BYTES + 16u : 0u);
+    size_t per = fmt == 1
+        ? 1400u + (s_fnp_snap ? 2u * FNPROBE_SNAP1_BYTES + 16u : 0u)
+        : 3800u + (s_fnp_snap ? 2u * FNPROBE_SNAP_BYTES + 16u : 0u);
     size_t BUF_SZ = 512u + (size_t)count * per;
     char *buf = (char *)malloc(BUF_SZ);
     if (!buf) { send_err(id, "oom"); return; }
     size_t pos = 0;
     pos += snprintf(buf + pos, BUF_SZ - pos,
-                    "{\"id\":%d,\"ok\":true,\"armed\":%d,\"total\":%llu,\"oldest\":%llu,\"entries\":[",
-                    id, FNP_ARMED, (unsigned long long)total, (unsigned long long)oldest);
+                    "{\"id\":%d,\"ok\":true,\"armed\":%d,\"total\":%llu,\"oldest\":%llu,\"fmt\":%d,\"entries\":[",
+                    id, FNP_ARMED, (unsigned long long)total, (unsigned long long)oldest, fmt);
     int emitted = 0;
     for (uint64_t s = since; s < total && emitted < count && pos < BUF_SZ - per; s++) {
         FnProbeRec *r = &s_fnp_ring[s % FNPROBE_CAP];
-        pos += snprintf(buf + pos, BUF_SZ - pos,
-            "%s{\"seq\":%llu,\"fn\":\"0x%08X\",\"ret\":\"0x%08X\",\"frame\":%u,\"v0\":\"0x%08X\","
-            "\"a0\":\"0x%08X\",\"a1\":\"0x%08X\",\"a2\":\"0x%08X\",\"a3\":\"0x%08X\",\"ram\":[",
-            emitted ? "," : "", (unsigned long long)r->seq, r->fn, r->ret, r->frame, r->v0,
-            r->a0, r->a1, r->a2, r->a3);
-        for (int k = 0; k < s_fnp_nram + s_fnp_nramrel; k++)
-            pos += snprintf(buf + pos, BUF_SZ - pos, "%s\"0x%08X\"", k ? "," : "", r->ram[k]);
-        pos += snprintf(buf + pos, BUF_SZ - pos, "]");
-        if (s_fnp_snap) {
-            pos += snprintf(buf + pos, BUF_SZ - pos, ",\"snap\":\"");
-            for (int k = 0; k < FNPROBE_SNAP_BYTES; k++)
-                pos += snprintf(buf + pos, BUF_SZ - pos, "%02x", r->snap[k]);
-            pos += snprintf(buf + pos, BUF_SZ - pos, "\"");
+        if (fmt == 1) {
+            pos += snprintf(buf + pos, BUF_SZ - pos,
+                "%s{\"seq\":%llu,\"fn\":\"0x%08X\",\"ret\":\"0x%08X\",\"frame\":%u,\"v0\":\"0x%08X\","
+                "\"a0\":\"0x%08X\",\"a1\":\"0x%08X\",\"a2\":\"0x%08X\",\"a3\":\"0x%08X\",\"ram\":[",
+                emitted ? "," : "", (unsigned long long)r->seq, r->fn, r->ret, r->frame, r->v0,
+                r->a0, r->a1, r->a2, r->a3);
+            for (int k = 0; k < PSX_FNPROBE_MAX_RAM; k++)
+                pos += snprintf(buf + pos, BUF_SZ - pos, "%s\"0x%08X\"", k ? "," : "", r->ram[k]);
+            pos += snprintf(buf + pos, BUF_SZ - pos, "]");
+            if (s_fnp_snap) {
+                pos += snprintf(buf + pos, BUF_SZ - pos, ",\"snap\":\"");
+                for (int e = 0; e < 24; e++)
+                    for (int k = 0; k < FNPROBE_SNAP1_ENT; k++)
+                        pos += snprintf(buf + pos, BUF_SZ - pos, "%02x",
+                                        r->snap[e * FNPROBE_SNAP_ENT + k]);
+                pos += snprintf(buf + pos, BUF_SZ - pos, "\"");
+            }
+            pos += snprintf(buf + pos, BUF_SZ - pos, "}");
+        } else {
+            pos += snprintf(buf + pos, BUF_SZ - pos,
+                "%s{\"seq\":%llu,\"fn\":\"0x%08X\",\"ret\":\"0x%08X\",\"frame\":%u,\"v0\":\"0x%08X\","
+                "\"a0\":\"0x%08X\",\"a1\":\"0x%08X\",\"a2\":\"0x%08X\",\"a3\":\"0x%08X\","
+                "\"a4\":\"0x%08X\",\"a5\":\"0x%08X\",\"ram\":[",
+                emitted ? "," : "", (unsigned long long)r->seq, r->fn, r->ret, r->frame, r->v0,
+                r->a0, r->a1, r->a2, r->a3, r->a4, r->a5);
+            for (int k = 0; k < PSX_FNPROBE_MAX_RAM; k++)
+                pos += snprintf(buf + pos, BUF_SZ - pos, "%s\"0x%08X\"", k ? "," : "", r->ram[k]);
+            pos += snprintf(buf + pos, BUF_SZ - pos,
+                            "],\"scratch\":[\"0x%08X\",\"0x%08X\",\"0x%08X\",\"0x%08X\"],"
+                            "\"balon\":{\"vy\":%d,\"vel\":%d}",
+                            r->scratch[0], r->scratch[1], r->scratch[2], r->scratch[3],
+                            (int)r->balon_vy, (int)r->balon_vel);
+            if (s_fnp_snap) {
+                pos += snprintf(buf + pos, BUF_SZ - pos, ",\"snap\":\"");
+                for (int k = 0; k < FNPROBE_SNAP_BYTES; k++)
+                    pos += snprintf(buf + pos, BUF_SZ - pos, "%02x", r->snap[k]);
+                pos += snprintf(buf + pos, BUF_SZ - pos, "\"");
+                if (r->tiene_antes) {
+                    pos += snprintf(buf + pos, BUF_SZ - pos, ",\"antes\":\"");
+                    for (int k = 0; k < FNPROBE_SNAP_BYTES; k++)
+                        pos += snprintf(buf + pos, BUF_SZ - pos, "%02x", r->antes[k]);
+                    pos += snprintf(buf + pos, BUF_SZ - pos, "\"");
+                }
+            }
+            pos += snprintf(buf + pos, BUF_SZ - pos, "}");
         }
-        pos += snprintf(buf + pos, BUF_SZ - pos, "}");
         emitted++;
     }
     pos += snprintf(buf + pos, BUF_SZ - pos, "],\"emitted\":%d}", emitted);

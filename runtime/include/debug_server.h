@@ -216,20 +216,44 @@ int debug_server_dirty_break_maybe_pause(uint32_t target, CPUState *cpu);
  * Addresses are virtual (0x8...) or physical; both are masked internally.
  * Call only from the emulation thread (the guest fiber). */
 #define PSX_FNPROBE_MAX_FNS    64
-#define PSX_FNPROBE_MAX_RAM    8
-#define PSX_FNPROBE_SNAP_BYTES (24 * 13)
+#define PSX_FNPROBE_MAX_RAM    12   /* 4 absolutas + hasta 8 relativas a a0 */
+#define PSX_FNPROBE_MAX_ABS    4
+#define PSX_FNPROBE_MAX_REL    8
+/* fmt 1 (viejo): 13 bytes por entidad. fmt 2: 26 bytes (13 viejos + anim,
+ * dir, ang, accion, destino_x/z, obj_x, objetivo_id, marca_id). */
+#define PSX_FNPROBE_SNAP_ENT    26
+#define PSX_FNPROBE_SNAP_BYTES  (24 * PSX_FNPROBE_SNAP_ENT)
+#define PSX_FNPROBE_SNAP1_ENT   13
+#define PSX_FNPROBE_SNAP1_BYTES (24 * PSX_FNPROBE_SNAP1_ENT)
+#define PSX_FNPROBE_SCRATCH    4
+#define PSX_FNPROBE_ANTES_BYTES PSX_FNPROBE_SNAP_BYTES
 
 typedef struct {
     uint64_t seq;
-    uint32_t fn, ret, frame, v0, a0, a1, a2, a3;
+    uint32_t fn, ret, frame, v0, a0, a1, a2, a3, a4, a5;
     uint32_t ram[PSX_FNPROBE_MAX_RAM];
+    uint32_t scratch[PSX_FNPROBE_SCRATCH];
+    uint32_t balon_vy, balon_vel;   /* entidad 0: +0x0C y +0x330 */
+    uint8_t  fmt;                   /* 1 o 2 (formato con que se grabo) */
+    uint8_t  tiene_antes;           /* 1 = `antes` trae la foto de la entrada */
     uint8_t  snap[PSX_FNPROBE_SNAP_BYTES];
+    uint8_t  antes[PSX_FNPROBE_ANTES_BYTES];
 } PsxFnProbeSample;
 
-/* Arm <= PSX_FNPROBE_MAX_FNS functions. Returns 1 when armed, 0 on bad input. */
+/* Arm <= PSX_FNPROBE_MAX_FNS functions. Returns 1 when armed, 0 on bad input.
+ * Version vieja: fmt 2, sin foto de antes. */
 int  debug_server_fnprobe_start(const uint32_t *fns, int nfns, uint32_t max_recs,
                                 const uint32_t *ram, int nram,
                                 const uint32_t *ramrel, int nramrel, int snap);
+/* Version fmt 2: `antes` (nfns enteros 0/1) pide la foto de la entrada para
+ * esas funciones; `ramrel_fn` (nfns*PSX_FNPROBE_MAX_RAM + cuentas) permite
+ * elegir las 8 palabras relativas a a0 por funcion (NULL = ramrel global). */
+int  debug_server_fnprobe_start_fmt2(const uint32_t *fns, int nfns, uint32_t max_recs,
+                                     const uint32_t *ram, int nram,
+                                     const uint32_t *ramrel, int nramrel, int snap,
+                                     const uint8_t *antes,
+                                     const uint32_t *ramrel_fn,
+                                     const uint8_t *ramrel_fn_n);
 void debug_server_fnprobe_stop(void);
 int  debug_server_fnprobe_armed(void);
 uint64_t debug_server_fnprobe_total(void);

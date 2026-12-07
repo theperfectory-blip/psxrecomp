@@ -575,16 +575,20 @@ static void vs_linea(char *out, size_t cap, const VsObj *o,
         "\"partido\":\"%s\",\"tick\":%u,\"fase_ini\":%u,\"fase_fin\":%u,"
         "\"estado\":\"%s\",\"pantalla\":\"%s\",\"frame\":%u,\"seq\":%llu,"
         "\"ret_pc\":\"0x%08X\",\"a0\":\"0x%08X\",\"a1\":\"0x%08X\","
-        "\"a2\":\"0x%08X\",\"a3\":\"0x%08X\",\"v0\":\"0x%08X\",\"ram\":[",
+        "\"a2\":\"0x%08X\",\"a3\":\"0x%08X\",\"a4\":\"0x%08X\",\"a5\":\"0x%08X\","
+        "\"v0\":\"0x%08X\",\"fmt\":%u,\"ram\":[",
         o->addr, s_imgs[o->img].nombre, s_imgs[o->img].nombre,
         o->es_void ? "void" : "valor", s_partido,
         (uint32_t)(s_frame_count - s_frame_ini), s_fase_ini,
         (uint32_t)psx_read_byte(VS_ESTADO_ADDR + 2), estado, estado,
         r->frame, (unsigned long long)r->seq, r->ret,
-        r->a0, r->a1, r->a2, r->a3, r->v0);
+        r->a0, r->a1, r->a2, r->a3, r->a4, r->a5, r->v0, (unsigned)r->fmt);
     for (k = 0; k < PSX_FNPROBE_MAX_RAM; k++)
         VS_ADD("%s\"0x%08X\"", k ? "," : "", r->ram[k]);
-    VS_ADD("],\"snap\":\"");
+    VS_ADD("],\"scratch\":[\"0x%08X\",\"0x%08X\",\"0x%08X\",\"0x%08X\"],"
+           "\"balon\":{\"vy\":%d,\"vel\":%d},\"snap\":\"",
+           r->scratch[0], r->scratch[1], r->scratch[2], r->scratch[3],
+           (int)r->balon_vy, (int)r->balon_vel);
     for (k = 0; k < PSX_FNPROBE_SNAP_BYTES; k++)
         VS_ADD("%02x", r->snap[k]);
     VS_ADD("\",\"llamadas_ciclo\":%u}", llamadas_ciclo);
