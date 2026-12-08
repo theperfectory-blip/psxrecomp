@@ -34,6 +34,11 @@ static void sleep_timer_ensure(void)
         CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                TIMER_ALL_ACCESS);
     if (!s_sleep_timer)
+        /* Windows 7 SP1 no conoce CREATE_WAITABLE_TIMER_HIGH_RESOLUTION:
+         * reintenta sin flags para obtener un temporizador normal. */
+        s_sleep_timer =
+            CreateWaitableTimerExW(NULL, NULL, 0, TIMER_ALL_ACCESS);
+    if (!s_sleep_timer)
         s_sleep_timer = CreateWaitableTimerW(NULL, FALSE, NULL);
 }
 

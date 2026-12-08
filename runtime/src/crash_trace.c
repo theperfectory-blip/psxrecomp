@@ -284,7 +284,12 @@ static void append_native_stack(char *buf, size_t cap, size_t *pos, uintptr_t st
             break;
         }
     }
+#if defined(_M_IX86) || defined(__i386__)
+    /* En x86 el TEB va por FS y StackBase está en el desplazamiento 0x04. */
+    uintptr_t base = (uintptr_t)__readfsdword(0x04);   /* fiber StackBase (high) */
+#else
     uintptr_t base = (uintptr_t)__readgsqword(0x08);   /* fiber StackBase (high) */
+#endif
     char probe;
     if (start_sp == 0) start_sp = (uintptr_t)&probe;
     start_sp &= ~(uintptr_t)7;
@@ -446,6 +451,19 @@ void psx_crash_trace_dump(const char *reason, void *seh_info) {
             kind = (k == 0) ? "read" : (k == 1) ? "write" : "execute";
             fault_addr = info->ExceptionRecord->ExceptionInformation[1];
         }
+        ULONG_PTR ctx_pc, ctx_sp, teb_base, teb_limit;
+#if defined(_M_IX86) || defined(__i386__)
+        /* x86: EIP/ESP y el TEB por FS (StackBase 0x04, StackLimit 0x08). */
+        ctx_pc = info->ContextRecord->Eip;
+        ctx_sp = info->ContextRecord->Esp;
+        teb_base = __readfsdword(0x04);
+        teb_limit = __readfsdword(0x08);
+#else
+        ctx_pc = info->ContextRecord->Rip;
+        ctx_sp = info->ContextRecord->Rsp;
+        teb_base = __readgsqword(0x08);
+        teb_limit = __readgsqword(0x10);
+#endif
         append_fmt(buf, sizeof(buf), &pos,
             "  \"seh\": {\n"
             "    \"code\": \"0x%08lX\",\n"
@@ -457,20 +475,27 @@ void psx_crash_trace_dump(const char *reason, void *seh_info) {
             "    \"stack_base\": \"0x%llX\",\n"
             "    \"stack_limit\": \"0x%llX\",\n",
             code, addr, kind, (void *)fault_addr,
-            (unsigned long long)info->ContextRecord->Rip,
-            (unsigned long long)info->ContextRecord->Rsp,
-            (unsigned long long)__readgsqword(0x08),
-            (unsigned long long)__readgsqword(0x10));
+            (unsigned long long)ctx_pc,
+            (unsigned long long)ctx_sp,
+            (unsigned long long)teb_base,
+            (unsigned long long)teb_limit);
         append_fmt(buf, sizeof(buf), &pos,
             "    \"thread_id\": %lu,\n"
             "    \"registers\": {\"rax\":\"0x%llX\",\"rcx\":\"0x%llX\","
             "\"rdx\":\"0x%llX\",\"r8\":\"0x%llX\",\"r9\":\"0x%llX\"},\n",
             GetCurrentThreadId(),
+#if defined(_M_IX86) || defined(__i386__)
+            (unsigned long long)info->ContextRecord->Eax,
+            (unsigned long long)info->ContextRecord->Ecx,
+            (unsigned long long)info->ContextRecord->Edx,
+            0ull, 0ull);   /* x86 no tiene r8/r9 */
+#else
             (unsigned long long)info->ContextRecord->Rax,
             (unsigned long long)info->ContextRecord->Rcx,
             (unsigned long long)info->ContextRecord->Rdx,
             (unsigned long long)info->ContextRecord->R8,
             (unsigned long long)info->ContextRecord->R9);
+#endif
 
         /* Module-relative location of the faulting instruction, so the
          * address survives ASLR and feeds straight into addr2line. */
@@ -498,7 +523,11 @@ void psx_crash_trace_dump(const char *reason, void *seh_info) {
         append_str(buf, sizeof(buf), &pos, "    \"stack_scan\": [");
         {
             CONTEXT *ctx = info->ContextRecord;
+#if defined(_M_IX86) || defined(__i386__)
+            ULONG_PTR *sp = (ULONG_PTR *)ctx->Esp;
+#else
             ULONG_PTR *sp = (ULONG_PTR *)ctx->Rsp;
+#endif
             int emitted = 0;
             for (int i = 0; i < 512 && emitted < 24; i++) {
                 ULONG_PTR v;
@@ -731,8 +760,13 @@ void psx_crash_trace_dump(const char *reason, void *seh_info) {
         if (pf) { fwrite(buf, 1, safe_pos, pf); fclose(pf); }
 
         uintptr_t sp = 0;
-        if (seh_info)
+        if (seh_info) {
+#if defined(_M_IX86) || defined(__i386__)
+            sp = (uintptr_t)((EXCEPTION_POINTERS *)seh_info)->ContextRecord->Esp;
+#else
             sp = (uintptr_t)((EXCEPTION_POINTERS *)seh_info)->ContextRecord->Rsp;
+#endif
+        }
         append_native_stack(buf, sizeof(buf), &pos, sp);
     }
 #endif

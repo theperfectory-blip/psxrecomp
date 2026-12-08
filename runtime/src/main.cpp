@@ -7298,10 +7298,15 @@ static int netplay_replay_catchup_should_live_present(uint32_t remaining) {
  * command while the game is still responsive (no need to reach the overflow),
  * and dumped in the crash report. Query the ring; never arm-and-capture. */
 #if defined(_WIN32)
-#include <intrin.h>   /* __readgsqword — fiber TEB StackBase */
+#include <intrin.h>   /* __readgsqword / __readfsdword — fiber TEB StackBase */
 static size_t host_stack_used(void) {
     char probe;
+#if defined(_M_IX86) || defined(__i386__)
+    /* En x86 el TEB va por FS y StackBase está en el desplazamiento 0x04. */
+    uintptr_t base = (uintptr_t)__readfsdword(0x04);   /* TEB StackBase (high) */
+#else
     uintptr_t base = (uintptr_t)__readgsqword(0x08);   /* TEB StackBase (high) */
+#endif
     uintptr_t sp   = (uintptr_t)&probe;
     return (base > sp) ? (size_t)(base - sp) : 0;
 }
