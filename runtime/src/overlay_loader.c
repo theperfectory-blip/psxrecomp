@@ -654,9 +654,6 @@ enum {
 static uint16_t *s_static_index[STATIC_INDEX_PAGES];
 static uint16_t  s_static_index_n[STATIC_INDEX_PAGES];
 static uint16_t  s_static_index_cap[STATIC_INDEX_PAGES];
-#ifdef PSX_X86E_DEBUG
-uint64_t g_x86e_queries, g_x86e_probes;
-#endif
 static uint8_t   s_static_index_off[STATIC_INDEX_PAGES];
 
 static int static_index_enabled(void) {
@@ -920,10 +917,6 @@ uint32_t psx_overlay_resident_crc_at(uint32_t phys, int *valid) {
     if (static_index_enabled() && page < (uint32_t)STATIC_INDEX_PAGES &&
         !s_static_index_off[page] && s_static_index[page]) {
         const uint32_t n = s_static_index_n[page];
-#ifdef PSX_X86E_DEBUG
-        g_x86e_queries++;
-        g_x86e_probes += n;
-#endif
         for (uint32_t k = 0; k < n; k++) {
             const uint32_t slot = s_static_index[page][k];
             static_resident_take(&s_static_match_cache[slot], slot, phys, &pick);
