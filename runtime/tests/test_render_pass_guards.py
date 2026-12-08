@@ -56,8 +56,16 @@ mem = (SRC / "memory.c").read_text(encoding="utf-8")
 for bits,width in ((8,1),(16,2),(32,4)):
     b = body(mem, f"static uint{bits}_t mmio_read{bits}(uint32_t addr) {{")
     guard = f"g_psx_render_pass_active && !render_pass_mmio_read_allowed(addr, {width})"
-    assert guard in b and b.index(guard) < b.index("psx_devices_mmio_sync();"), (
+    assert guard in b and b.index(guard) < b.index("mmio_pre_access(addr);"), (
         "device reads must be refused before effects at every access width")
+# F6b #1: MMIO device catch-up moved into one choke point. It must still catch
+# every device up (psx_devices_mmio_sync) for the register ranges that can
+# observe or re-arm one; only the classified GPU/config ranges take the
+# clock-only fast path.
+mmio_pre = body(mem, "static void mmio_pre_access(uint32_t addr) {")
+assert ("psx_devices_mmio_sync();" in mmio_pre and
+        "psx_devices_mmio_sync_fast();" in mmio_pre), (
+    "the MMIO choke point must keep the full device catch-up path")
 assert mem.count("if (!g_psx_render_pass_active) sio_tick(0);") == 2 and \
     "if (addr < 0x1F801074u && !g_psx_render_pass_active) sio_tick(0);" in mem, (
         "I_STAT reads must not advance the uncheckpointed SIO countdown in a pass")

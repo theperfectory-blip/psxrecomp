@@ -64,6 +64,7 @@ void ds_note_read(uint32_t addr, uint8_t width);
 void ds_note_write(uint32_t addr, uint8_t width);
 void ds_note_dma_write(void);
 void psx_devices_mmio_sync(void);
+void psx_devices_mmio_sync_fast(void);
 void psx_fatal_halt(const char *reason);
 void psx_irq_refresh_cause_ip2(void);
 int sio_card_should_hold_imask_bit7(void);
@@ -169,6 +170,7 @@ void ds_note_read(uint32_t addr, uint8_t width) { (void)addr; (void)width; }
 void ds_note_write(uint32_t addr, uint8_t width) { (void)addr; (void)width; }
 void ds_note_dma_write(void) {}
 void psx_devices_mmio_sync(void) {}
+void psx_devices_mmio_sync_fast(void) {}
 void psx_fatal_halt(const char *reason) { fprintf(stderr, "%s\n", reason); abort(); }
 void psx_irq_refresh_cause_ip2(void) {}
 int sio_card_should_hold_imask_bit7(void) { return 0; }

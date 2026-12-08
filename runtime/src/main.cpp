@@ -19682,6 +19682,23 @@ session_reboot:
     }
     latency_ring_set_backend(g_vk_active ? "vulkan" : g_gl_active ? "opengl" : "software");
     latency_ring_set_present_mode(present_effective_swap_interval());
+#ifdef PSX_PERF_FILE
+    /* x86d: which renderer ended up active and what was asked for. The GL
+     * strings and the fallback reason are written by gl_renderer_init_context. */
+    psx_perf_info("renderer_pedido",
+                  g_video_renderer == 1 ? "opengl" :
+                  g_video_renderer == 2 ? "vulkan" : "software");
+    psx_perf_info("renderer_activo",
+                  g_gl_active ? "opengl" : g_vk_active ? "vulkan" : "software");
+    {
+        GpuDisplayInfo di;
+        char b[96];
+        gpu_get_display_info(&di);
+        snprintf(b, sizeof b, "%ux%u %s", di.width, di.height,
+                 di.depth24 ? "24bpp" : "15bpp");
+        psx_perf_info("pantalla", b);
+    }
+#endif
     /* Title bar shows the clean game title (set at window creation); the active
      * renderer is reported via the debug server / config, not appended here. */
 

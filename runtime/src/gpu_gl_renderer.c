@@ -98,6 +98,9 @@
 #include "psx_openxr.h"
 #include "openxr_color.h"
 #include "present_thread.h"
+#ifdef PSX_PERF_FILE
+#include "host_sampler.h"   /* x86d: contadores GL y ficha del renderer */
+#endif
 
 #include "psx_sdl.h"
 #if defined(PSX_SDL3)
@@ -324,6 +327,14 @@ static volatile int s_pt_interval_gen = 0; /* bumped per swap-interval change */
 static GLuint pt_target_fbo(void);
 static void APIENTRY gl_bind_fb_redirect(GLenum target, GLuint fb) {
     if (fb == 0 && s_pt_on) fb = pt_target_fbo();
+#ifdef PSX_PERF_FILE
+    {
+        /* x86d: count only real changes, and only the binds that go through
+         * the renderer (the raw pointer is the present thread's own context). */
+        static GLuint last_fb;
+        if (fb != last_fb) { last_fb = fb; psx_perf_gl_state(0); }
+    }
+#endif
     p_glBindFramebuffer_raw(target, fb);
 }
 
@@ -387,6 +398,122 @@ static int load_modern_gl(void) {
 #undef LOAD
     return ok;
 }
+
+/* ---- x86d: GL call wrappers --------------------------------------------
+ * Only with PSX_PERF_FILE: they count and time the calls that matter for a
+ * slow old driver (draws, uploads, GPU->CPU reads, sync points, swaps) and add
+ * the time spent on the emulation thread to the profiler's gpu(dibujo) stage.
+ * Without the option NONE of this exists: the macros below are not defined,
+ * so every call in this file is the original one and the code is unchanged. */
+#ifdef PSX_PERF_FILE
+static int psxgl_bpp(GLenum format, GLenum type)
+{
+    if (type == GL_UNSIGNED_SHORT) return 2;
+    if (format == GL_RGB) return 3;
+    return 4;   /* RGBA / BGRA / UNKNOWN with bytes */
+}
+
+static void psxgl_draw_arrays(GLenum mode, GLint first, GLsizei count)
+{
+    (void)mode; (void)first; (void)count;
+    psx_perf_gl_draw();
+    glDrawArrays(mode, first, count);
+}
+
+static void psxgl_tex_sub_image_2d(GLenum target, GLint level, GLint xoff,
+                                   GLint yoff, GLsizei w, GLsizei h,
+                                   GLenum format, GLenum type, const void *px)
+{
+    uint64_t bytes = (uint64_t)w * (uint64_t)h *
+                     (uint64_t)psxgl_bpp(format, type);
+    uint64_t t0 = psx_perf_now();
+    glTexSubImage2D(target, level, xoff, yoff, w, h, format, type, px);
+    psx_perf_gl_tex(bytes, psx_perf_now() - t0);
+}
+
+static void psxgl_read_pixels(GLint x, GLint y, GLsizei w, GLsizei h,
+                              GLenum format, GLenum type, void *px)
+{
+    uint64_t bytes = (uint64_t)w * (uint64_t)h *
+                     (uint64_t)psxgl_bpp(format, type);
+    uint64_t t0 = psx_perf_now();
+    glReadPixels(x, y, w, h, format, type, px);
+    psx_perf_gl_read(bytes, psx_perf_now() - t0);
+}
+
+static void psxgl_get_tex_image(GLenum target, GLint level, GLenum format,
+                                GLenum type, void *px)
+{
+    uint64_t t0 = psx_perf_now();
+    glGetTexImage(target, level, format, type, px);
+    /* Size unknown at this call site (debug capture only): bytes stay 0. */
+    psx_perf_gl_read(0, psx_perf_now() - t0);
+}
+
+static void psxgl_finish(void)
+{
+    uint64_t t0 = psx_perf_now();
+    glFinish();
+    psx_perf_gl_sync(0, psx_perf_now() - t0);
+}
+
+static void psxgl_flush(void)
+{
+    uint64_t t0 = psx_perf_now();
+    glFlush();
+    psx_perf_gl_sync(1, psx_perf_now() - t0);
+}
+
+static void psxgl_use_program(GLuint p)
+{
+    static GLuint last_prog;
+    if (p != last_prog) { last_prog = p; psx_perf_gl_state(1); }
+    p_glUseProgram(p);
+}
+
+static void psxgl_buffer_data(GLenum target, ptrdiff_t size, const void *data,
+                              GLenum usage)
+{
+    uint64_t t0 = psx_perf_now();
+    p_glBufferData(target, size, data, usage);
+    psx_perf_gl_buf((uint64_t)(size > 0 ? size : 0),
+                    psx_perf_now() - t0);
+}
+
+static void psxgl_wait_sync(void *ctx, GLbitfield flags, uint64_t timeout)
+{
+    uint64_t t0 = psx_perf_now();
+    p_glWaitSync(ctx, flags, timeout);
+    psx_perf_gl_sync(2, psx_perf_now() - t0);
+}
+
+/* Reading map (glMapBuffer on a pixel-pack buffer): on an old driver this is
+ * where the CPU waits for the transfer. Bytes are unknown here; the call and
+ * its time are what matters. */
+static void *psxgl_map_buffer(GLenum target, GLenum access)
+{
+    uint64_t t0 = psx_perf_now();
+    void *p = p_glMapBuffer(target, access);
+    if (access == GL_READ_ONLY)
+        psx_perf_gl_read(0, psx_perf_now() - t0);
+    return p;
+}
+
+#define glDrawArrays(m, f, c) \
+    psxgl_draw_arrays((m), (f), (c))
+#define glTexSubImage2D(t, l, x, y, w, h, fm, ty, p) \
+    psxgl_tex_sub_image_2d((t), (l), (x), (y), (w), (h), (fm), (ty), (p))
+#define glReadPixels(x, y, w, h, fm, ty, p) \
+    psxgl_read_pixels((x), (y), (w), (h), (fm), (ty), (p))
+#define glGetTexImage(t, l, fm, ty, p) \
+    psxgl_get_tex_image((t), (l), (fm), (ty), (p))
+#define glFinish() psxgl_finish()
+#define glFlush()  psxgl_flush()
+#define p_glUseProgram(p) psxgl_use_program((p))
+#define p_glBufferData(t, s, d, u) psxgl_buffer_data((t), (s), (d), (u))
+#define p_glWaitSync(c, f, t) psxgl_wait_sync((c), (f), (t))
+#define p_glMapBuffer(t, a) psxgl_map_buffer((t), (a))
+#endif /* PSX_PERF_FILE */
 
 /* ---- state ------------------------------------------------------------- */
 static SDL_Window   *s_win = NULL;
@@ -6235,6 +6362,35 @@ int gl_renderer_select_texture_bank_live_clut(uint16_t id) {
     return 1;
 }
 
+#ifdef PSX_PERF_FILE
+/* x86d: the GL strings + context profile go to perfil_FECHA_info.txt. Only
+ * called with the context current. */
+static void gl_perf_sheet_ok(void)
+{
+    const char *vendor = (const char *)glGetString(GL_VENDOR);
+    const char *render = (const char *)glGetString(GL_RENDERER);
+    const char *ver    = (const char *)glGetString(GL_VERSION);
+    const char *glsl   = (const char *)glGetString(GL_SHADING_LANGUAGE_VERSION);
+    int major = 0, minor = 0, prof = -1;
+    char buf[64];
+
+    psx_perf_info("gl_vendor", vendor ? vendor : "?");
+    psx_perf_info("gl_renderer", render ? render : "?");
+    psx_perf_info("gl_version", ver ? ver : "?");
+    psx_perf_info("gl_sl_version", glsl ? glsl : "?");
+    (void)SDL_GL_GetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, &major);
+    (void)SDL_GL_GetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, &minor);
+    (void)SDL_GL_GetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, &prof);
+    snprintf(buf, sizeof buf, "%s %d.%d",
+             prof == SDL_GL_CONTEXT_PROFILE_CORE ? "core" :
+             prof == SDL_GL_CONTEXT_PROFILE_COMPATIBILITY ? "compat" :
+             prof == SDL_GL_CONTEXT_PROFILE_ES ? "es" : "desconocido",
+             major, minor);
+    psx_perf_info("gl_perfil", buf);
+    psx_perf_info("gl_resultado", "ok");
+}
+#endif
+
 int gl_renderer_init_context(SDL_Window *win) {
     s_win = win;
     s_present_w = 0;
@@ -6242,8 +6398,18 @@ int gl_renderer_init_context(SDL_Window *win) {
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
     SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
     s_ctx = SDL_GL_CreateContext(win);
-    if (!s_ctx) { fprintf(stdout, "psxrecomp: GL context creation failed (%s)\n", SDL_GetError()); return 0; }
-    if (SDL_GL_MakeCurrent(win, s_ctx) != 0) { fprintf(stdout, "psxrecomp: MakeCurrent failed (%s)\n", SDL_GetError()); SDL_GL_DeleteContext(s_ctx); s_ctx=NULL; return 0; }
+    if (!s_ctx) { fprintf(stdout, "psxrecomp: GL context creation failed (%s)\n", SDL_GetError());
+#ifdef PSX_PERF_FILE
+        psx_perf_info("gl_error", SDL_GetError());
+        psx_perf_info("gl_resultado", "sin contexto GL (caida a software)");
+#endif
+        return 0; }
+    if (SDL_GL_MakeCurrent(win, s_ctx) != 0) { fprintf(stdout, "psxrecomp: MakeCurrent failed (%s)\n", SDL_GetError()); SDL_GL_DeleteContext(s_ctx); s_ctx=NULL;
+#ifdef PSX_PERF_FILE
+        psx_perf_info("gl_error", SDL_GetError());
+        psx_perf_info("gl_resultado", "MakeCurrent fallo (caida a software)");
+#endif
+        return 0; }
     /* Swap interval: 1=vsync (tear-free, default), 0=immediate (lowest display
      * latency, may tear; our wall-clock pacer still holds 59.94Hz), -1=adaptive.
      * Adaptive falls back to vsync if the driver rejects it. */
@@ -6316,10 +6482,16 @@ int gl_renderer_init_context(SDL_Window *win) {
     if (ok) ok = init_gpu_raster();
     if (!ok) {
         fprintf(stdout, "psxrecomp: GL pipeline init failed — falling back to software renderer\n");
+#ifdef PSX_PERF_FILE
+        psx_perf_info("gl_resultado", "caida a software: falta un punto de entrada GL 3.3, un shader o un FBO");
+#endif
         SDL_GL_DeleteContext(s_ctx); s_ctx = NULL;
         s_raster_ok = 0;
         return 0;
     }
+#ifdef PSX_PERF_FILE
+    gl_perf_sheet_ok();
+#endif
     return 1;
 }
 
@@ -9255,8 +9427,16 @@ static int pt_cb_ctx(void *user, int current) {
 }
 
 /* The one owned swap call: the composing thread's (direct) or the present
- * thread's. */
-static void gl_window_swap(void) { SDL_GL_SwapWindow(s_win); }
+ * thread's. x86d times it: this is where a vsync wait shows up. */
+static void gl_window_swap(void) {
+#ifdef PSX_PERF_FILE
+    uint64_t t0 = psx_perf_now();
+    SDL_GL_SwapWindow(s_win);
+    psx_perf_gl_swap(psx_perf_now() - t0);
+#else
+    SDL_GL_SwapWindow(s_win);
+#endif
+}
 
 static void *pt_cb_present(void *user, int slot, void *ready) {
     (void)user;
@@ -9306,6 +9486,9 @@ static int pt_begin(void) {
     if (!s_pt_want || s_pt_on || !s_win || !s_ctx) return 0;
     if (!p_glFenceSync || !p_glWaitSync || !p_glDeleteSync) {
         fprintf(stdout, "psxrecomp: present thread: no sync objects; swaps stay on the render thread\n");
+#ifdef PSX_PERF_FILE
+        psx_perf_info("present_thread", "off (sin objetos de sincronizacion GL 3.2)");
+#endif
         return 0;
     }
     /* The slots stand in for the window's back buffer: same channels, so
@@ -9326,6 +9509,9 @@ static int pt_begin(void) {
     if (!s_pt_ctx) {
         fprintf(stdout, "psxrecomp: present thread: shared context failed (%s); swaps stay on "
                 "the render thread\n", SDL_GetError());
+#ifdef PSX_PERF_FILE
+        psx_perf_info("present_thread", "off (el contexto compartido fallo)");
+#endif
         SDL_GL_MakeCurrent(s_win, s_ctx);
         return 0;
     }
@@ -9336,6 +9522,9 @@ static int pt_begin(void) {
     PtConfig c = { s_pt_slots, pt_cb_ctx, pt_cb_present, pt_cb_dispose, NULL };
     if (!pt_start(&c)) {
         fprintf(stdout, "psxrecomp: present thread: start failed; swaps stay on the render thread\n");
+#ifdef PSX_PERF_FILE
+        psx_perf_info("present_thread", "off (pt_start fallo)");
+#endif
         SDL_GL_DeleteContext(s_pt_ctx);
         s_pt_ctx = NULL;
         SDL_GL_MakeCurrent(s_win, s_ctx);
@@ -9343,6 +9532,13 @@ static int pt_begin(void) {
     }
     s_pt_on = 1;
     fprintf(stdout, "psxrecomp: present thread on (%d slots)\n", s_pt_slots);
+#ifdef PSX_PERF_FILE
+    {
+        char b[64];
+        snprintf(b, sizeof b, "on (%d slots)", s_pt_slots);
+        psx_perf_info("present_thread", b);
+    }
+#endif
     return 1;
 }
 
@@ -9352,6 +9548,9 @@ static void pt_end(void) {
     glFlush();
     pt_stop();
     s_pt_on = 0;
+#ifdef PSX_PERF_FILE
+    psx_perf_info("present_thread", "off");
+#endif
     for (int i = 0; i < PT_MAX_SLOTS; i++) {
         if (s_pts_fbo[i]) {
             p_glDeleteFramebuffers(1, &s_pts_fbo[i]);
@@ -13620,6 +13819,13 @@ int gl_renderer_render_thread_start(int max_frames) {
         return 0;
     }
     gr_refresh_backend();
+#ifdef PSX_PERF_FILE
+    {
+        char b[64];
+        snprintf(b, sizeof b, "on (%d cuadros en vuelo)", cfg.max_frames);
+        psx_perf_info("render_thread", b);
+    }
+#endif
     return 1;
 }
 
@@ -13628,6 +13834,9 @@ void gl_renderer_render_thread_stop(void) {
     const int held = rt_held();
     rt_stop();                       /* drains; the context is current here again */
     pt_end();
+#ifdef PSX_PERF_FILE
+    psx_perf_info("render_thread", "off");
+#endif
     /* Unheld, the private copy holds the final HD-authoritative draws. */
     if (!held) rth_hd_publish_private();
     s_rth_on = 0;

@@ -3,10 +3,13 @@
  * Two modes:
  *  - debug-tools builds: a ring of the emulation thread's instruction
  *    pointers (TCP host_profile, tools/host_profile.py).
- *  - PSX_PERF_FILE builds (x86b): the same 1 kHz SuspendThread loop samples
- *    every registered thread (emulation, render, present, SDL audio) straight
- *    into perfil/perfil_FECHA.bin and writes perfil_FECHA.tsv once per second.
- *    Works with PSX_DEBUG_TOOLS=OFF.
+ *  - PSX_PERF_FILE builds (x86b/x86d): the same 1 kHz SuspendThread loop
+ *    samples every registered thread (emulation, render, present, SDL audio)
+ *    straight into perfil/perfil_FECHA.bin and writes perfil_FECHA.tsv once
+ *    per second. Since x86d each sample also names the loaded module it is in
+ *    (perfil_FECHA_modulos.tsv), the .tsv carries the GL call counters of the
+ *    second, and perfil_FECHA_info.txt records the active renderer, its GL
+ *    strings and why it is active. Works with PSX_DEBUG_TOOLS=OFF.
  *
  * A background thread samples the emulation thread's instruction pointer
  * every millisecond into a ring, tagged with the guest frame and whether a
@@ -62,29 +65,52 @@ void host_sampler_start(void) {}
 #include "render_thread.h"
 #include "present_thread.h"
 
-/* ---- x86b whole-session profiler ----------------------------------------
+/* ---- x86b/x86d whole-session profiler -----------------------------------
  * Layout of perfil_FECHA.bin (all little-endian, no padding: 64-byte header
- * then 8-byte samples appended in time order):
- *   PerfHeader, then { u32 rva; u8 role; u8 flags; u16 second; } * N.
+ * then samples appended in time order).
+ *   v1 (PSXPRF1): PerfHeader, then { u32 rva; u8 role; u8 flags; u16 second; }
+ *                 x N.  rva = pc - base of the .exe.
+ *   v2 (PSXPRF2, x86d): PerfHeader (reserved = sample size, 12), then
+ *                 { u32 module_rva; u16 module; u8 role; u8 flags; u16 second;
+ *                   u16 reserved; } x N.
+ *                 module indexes perfil_FECHA_modulos.tsv; module_rva is the
+ *                 offset inside that module. 0xFFFF = no module.
  * flags bit0: a render pass was active on that thread when sampled. */
 #define PERF_MAX_THREADS 8
 #define PERF_STAGE_COUNT 6
 #define PERF_HDR_SIZE    64
 #define PERF_BUF_SAMPLES 8192
+#define PERF_SAMPLE_SIZE 12          /* v2 record, see perf_emit */
+#define PERF_MAX_MODULES 128
+#define PERF_NO_MODULE   0xFFFFu
 
 typedef struct PerfHeader {
-    char     magic[8];        /* "PSXPRF1\0" */
-    uint32_t version;         /* 1 */
+    char     magic[8];        /* "PSXPRF2\0" */
+    uint32_t version;         /* 2 */
     uint32_t header_size;     /* PERF_HDR_SIZE */
-    uint64_t image_base;      /* runtime base the RVAs are relative to */
+    uint64_t image_base;      /* base del .exe (compatibilidad) */
     uint64_t qpc_freq;        /* ticks per second */
     uint64_t start_unix;      /* time(NULL) at start */
     uint64_t samples_count;   /* samples written (patched as we flush) */
     uint32_t guest_hz_milli;  /* guest refresh rate * 1000 (59600) */
     uint32_t period_us;       /* sampler period */
     uint32_t nthreads;        /* registered threads at last flush */
-    uint32_t reserved;
+    uint32_t sample_size;     /* bytes per sample (12; v1 files have no field) */
 } PerfHeader;
+
+/* Loaded-module table (x86d). A sample names its module by index and its RVA
+ * inside it; the .tsv keeps one section per change, keyed by second. */
+typedef struct PerfModule {
+    uintptr_t base;
+    uint32_t  size;
+    char      name[96];
+} PerfModule;
+
+typedef struct PerfModuleSnap {
+    uint16_t desde;           /* primer segundo que usa esta tabla */
+    int      count;
+    PerfModule mods[PERF_MAX_MODULES];
+} PerfModuleSnap;
 
 typedef struct PerfThread {
     HANDLE handle;
@@ -102,7 +128,7 @@ static uint64_t s_perf_samples;
 static double s_perf_guest_hz = 59.94;
 static int s_perf_period_ms = 1;
 static volatile uint64_t s_perf_stage[PERF_STAGE_COUNT];
-static uint8_t s_perf_buf[PERF_BUF_SAMPLES * 8];
+static uint8_t s_perf_buf[PERF_BUF_SAMPLES * PERF_SAMPLE_SIZE];
 static size_t s_perf_buf_len;
 static uint16_t s_perf_sec = 0xFFFF;
 static uint64_t s_perf_last_flush_sec = 0xFFFFFFFFull;
@@ -114,8 +140,32 @@ static uint64_t s_perf_last_guest;
 static uint64_t s_perf_last_pacer;
 static uint64_t s_perf_last_audio;
 static uint64_t s_perf_last_present;
+static PsxGlCounters s_perf_last_gl;
 static CRITICAL_SECTION s_perf_lock;
 static volatile LONG s_perf_done;
+
+/* x86d: modules, GL counters and the renderer sheet. */
+static FILE *s_perf_info;
+static FILE *s_perf_mods;
+static PerfModuleSnap s_pmod;          /* tabla vigente */
+static int s_pmod_snapshot;            /* 1, 2, ... */
+static uint16_t s_pmod_desde;          /* segundo del ultimo snapshot */
+static PsxGlCounters s_gl;
+static DWORD s_perf_emu_tid;           /* hilo de emulacion (la muestra role EMU) */
+static int s_perf_emu_tid_set;
+/* psapi.dll / kernel32 K32* entry points, resolved at runtime so the build
+ * gains no new import (Win7 has both). */
+typedef BOOL  (WINAPI *PerfEnumModulesFn)(HANDLE, HMODULE *, DWORD, LPDWORD);
+typedef BOOL  (WINAPI *PerfModuleInfoFn)(HANDLE, HMODULE, void *, DWORD);
+typedef DWORD (WINAPI *PerfModuleNameFn)(HANDLE, HMODULE, LPSTR, DWORD);
+typedef struct PerfModuleInfo {
+    void  *base;
+    DWORD  size;
+    void  *entry;
+} PerfModuleInfo;
+static PerfEnumModulesFn s_p_enum_mods;
+static PerfModuleInfoFn  s_p_mod_info;
+static PerfModuleNameFn  s_p_mod_name;
 
 /* main.cpp: guest execution and pacer ticks already measured by the
  * runtime-perf counters (this build forces them on). */
@@ -141,6 +191,242 @@ static uint64_t perf_frames_read(void)
         a = s_frame_count;
     } while (a != b);
     return a;
+}
+
+/* ---- x86d helpers -------------------------------------------------------- */
+
+uint64_t psx_perf_now(void)
+{
+    LARGE_INTEGER c;
+    if (!QueryPerformanceCounter(&c))
+        return 0;
+    return (uint64_t)c.QuadPart;
+}
+
+/* Counters are updated from the emulation, render and present threads. They
+ * are 64-bit and only ever grow; a torn read is filtered by the loop and the
+ * worst a simultaneous increment can do is lose one tick of one counter for
+ * one second, which the profiler's resolution does not care about. */
+static uint64_t perf_gl_read(const volatile uint64_t *p)
+{
+    uint64_t a = *p, b;
+    do {
+        b = a;
+        a = *p;
+    } while (a != b);
+    return a;
+}
+
+static void perf_gl_emu_ticks(uint64_t ticks)
+{
+    if (ticks && s_perf_emu_tid_set && GetCurrentThreadId() == s_perf_emu_tid)
+        s_gl.emu_ticks += ticks;
+}
+
+void psx_perf_gl_draw(void) { s_gl.draws++; }
+
+void psx_perf_gl_tex(uint64_t bytes, uint64_t ticks)
+{
+    s_gl.tex_calls++;
+    s_gl.tex_bytes += bytes;
+    s_gl.tex_ticks += ticks;
+    perf_gl_emu_ticks(ticks);
+}
+
+void psx_perf_gl_buf(uint64_t bytes, uint64_t ticks)
+{
+    s_gl.buf_calls++;
+    s_gl.buf_bytes += bytes;
+    s_gl.buf_ticks += ticks;
+    perf_gl_emu_ticks(ticks);
+}
+
+void psx_perf_gl_read(uint64_t bytes, uint64_t ticks)
+{
+    s_gl.read_calls++;
+    s_gl.read_bytes += bytes;
+    s_gl.read_ticks += ticks;
+    perf_gl_emu_ticks(ticks);
+}
+
+void psx_perf_gl_sync(int kind, uint64_t ticks)
+{
+    if (kind == 0)      { s_gl.finish_calls++; s_gl.finish_ticks += ticks; }
+    else if (kind == 1) { s_gl.flush_calls++;  s_gl.flush_ticks  += ticks; }
+    else                { s_gl.wait_calls++;   s_gl.wait_ticks   += ticks; }
+    perf_gl_emu_ticks(ticks);
+}
+
+void psx_perf_gl_state(int kind)
+{
+    if (kind == 0) s_gl.fbo_changes++;
+    else           s_gl.program_changes++;
+}
+
+void psx_perf_gl_swap(uint64_t ticks)
+{
+    s_gl.swap_calls++;
+    s_gl.swap_ticks += ticks;
+    perf_gl_emu_ticks(ticks);
+}
+
+void psx_perf_gl_snapshot(PsxGlCounters *out)
+{
+    if (!out)
+        return;
+    memset(out, 0, sizeof *out);
+    out->draws           = perf_gl_read(&s_gl.draws);
+    out->tex_calls       = perf_gl_read(&s_gl.tex_calls);
+    out->tex_bytes       = perf_gl_read(&s_gl.tex_bytes);
+    out->tex_ticks       = perf_gl_read(&s_gl.tex_ticks);
+    out->buf_calls       = perf_gl_read(&s_gl.buf_calls);
+    out->buf_bytes       = perf_gl_read(&s_gl.buf_bytes);
+    out->buf_ticks       = perf_gl_read(&s_gl.buf_ticks);
+    out->read_calls      = perf_gl_read(&s_gl.read_calls);
+    out->read_bytes      = perf_gl_read(&s_gl.read_bytes);
+    out->read_ticks      = perf_gl_read(&s_gl.read_ticks);
+    out->finish_calls    = perf_gl_read(&s_gl.finish_calls);
+    out->finish_ticks    = perf_gl_read(&s_gl.finish_ticks);
+    out->flush_calls     = perf_gl_read(&s_gl.flush_calls);
+    out->flush_ticks     = perf_gl_read(&s_gl.flush_ticks);
+    out->wait_calls      = perf_gl_read(&s_gl.wait_calls);
+    out->wait_ticks      = perf_gl_read(&s_gl.wait_ticks);
+    out->fbo_changes     = perf_gl_read(&s_gl.fbo_changes);
+    out->program_changes = perf_gl_read(&s_gl.program_changes);
+    out->swap_calls      = perf_gl_read(&s_gl.swap_calls);
+    out->swap_ticks      = perf_gl_read(&s_gl.swap_ticks);
+    out->emu_ticks       = perf_gl_read(&s_gl.emu_ticks);
+}
+
+void psx_perf_info(const char *key, const char *value)
+{
+    if (!s_perf_info || !key)
+        return;
+    EnterCriticalSection(&s_perf_lock);
+    fprintf(s_perf_info, "%s=%s\n", key, value ? value : "");
+    fflush(s_perf_info);
+    LeaveCriticalSection(&s_perf_lock);
+}
+
+/* psapi.dll or kernel32 K32* (Win7). Resolved lazily: no new import. */
+static void perf_modules_api(void)
+{
+    static int done;
+    if (done)
+        return;
+    done = 1;
+    {
+        HMODULE k = GetModuleHandleW(L"kernel32.dll");
+        if (k) {
+            s_p_enum_mods = (PerfEnumModulesFn)(void *)GetProcAddress(k, "K32EnumProcessModules");
+            s_p_mod_info  = (PerfModuleInfoFn)(void *)GetProcAddress(k, "K32GetModuleInformation");
+            s_p_mod_name  = (PerfModuleNameFn)(void *)GetProcAddress(k, "K32GetModuleBaseNameA");
+        }
+        if (!s_p_enum_mods || !s_p_mod_info || !s_p_mod_name) {
+            HMODULE p = LoadLibraryW(L"psapi.dll");
+            if (!p)
+                return;
+            s_p_enum_mods = (PerfEnumModulesFn)(void *)GetProcAddress(p, "EnumProcessModules");
+            s_p_mod_info  = (PerfModuleInfoFn)(void *)GetProcAddress(p, "GetModuleInformation");
+            s_p_mod_name  = (PerfModuleNameFn)(void *)GetProcAddress(p, "GetModuleBaseNameA");
+        }
+    }
+}
+
+/* Fill `out` with the modules loaded right now; returns the count. */
+static int perf_modules_enum(PerfModule *out, int cap)
+{
+    HMODULE mods[PERF_MAX_MODULES * 2];
+    DWORD needed = 0;
+    int i, n, k = 0;
+    HANDLE hp = GetCurrentProcess();
+
+    perf_modules_api();
+    if (!s_p_enum_mods || !s_p_mod_info || !s_p_mod_name)
+        return 0;
+    if (!s_p_enum_mods(hp, mods, sizeof mods, &needed))
+        return 0;
+    n = (int)(needed / sizeof(HMODULE));
+    if (n > (int)(sizeof mods / sizeof mods[0]))
+        n = (int)(sizeof mods / sizeof mods[0]);
+    for (i = 0; i < n && k < cap; i++) {
+        PerfModuleInfo mi;
+        char name[sizeof out[k].name];
+        if (!s_p_mod_info(hp, mods[i], &mi, sizeof mi))
+            continue;
+        name[0] = '\0';
+        if (!s_p_mod_name(hp, mods[i], name, (DWORD)sizeof name) || !name[0])
+            continue;
+        name[sizeof name - 1] = '\0';
+        out[k].base = (uintptr_t)mi.base;
+        out[k].size = (uint32_t)mi.size;
+        memcpy(out[k].name, name, sizeof out[k].name);
+        k++;
+    }
+    return k;
+}
+
+/* Re-read the module list; write a new section of perfil_FECHA_modulos.tsv
+ * only when something changed (loaded/unloaded/rebased). */
+static void perf_modules_refresh(uint16_t sec)
+{
+    PerfModule now[PERF_MAX_MODULES];
+    int n = perf_modules_enum(now, PERF_MAX_MODULES);
+    int same = (n == s_pmod.count);
+    int i;
+
+    if (n == 0)
+        return;
+    for (i = 0; same && i < n; i++) {
+        const PerfModule *a = &now[i], *b = &s_pmod.mods[i];
+        if (a->base != b->base || a->size != b->size ||
+            strcmp(a->name, b->name) != 0)
+            same = 0;
+    }
+    if (same)
+        return;
+    s_pmod.count = n;
+    memcpy(s_pmod.mods, now, (size_t)n * sizeof now[0]);
+    s_pmod.desde = sec;
+    s_pmod_snapshot++;
+    if (!s_perf_mods)
+        return;
+    EnterCriticalSection(&s_perf_lock);
+    fprintf(s_perf_mods, "# PSXPRF2 modulos snapshot=%d desde_segundo=%u modulos=%d\n",
+            s_pmod_snapshot, (unsigned)sec, n);
+    for (i = 0; i < n; i++)
+        fprintf(s_perf_mods, "%d\t0x%llX\t0x%X\t%s\n", i,
+                (unsigned long long)s_pmod.mods[i].base,
+                (unsigned)s_pmod.mods[i].size, s_pmod.mods[i].name);
+    fflush(s_perf_mods);
+    LeaveCriticalSection(&s_perf_lock);
+}
+
+/* Module index and RVA inside it for a sampled PC. */
+static uint16_t perf_module_for(uintptr_t pc, uint32_t *rva)
+{
+    int i;
+    if (pc >= s_image_base && pc - s_image_base <= 0xFFFFFFFFu) {
+        /* The .exe is always index 0 in the table below; keep its offsets
+         * relative to the same base the v1 files used. Only PCs INSIDE the
+         * image (coordinator fix 2026-12-08: without the size check every DLL
+         * above the .exe base, ntdll/atioglxx included, was filed as .exe). */
+        for (i = 0; i < s_pmod.count; i++)
+            if (s_pmod.mods[i].base == s_image_base &&
+                pc - s_image_base < (uintptr_t)s_pmod.mods[i].size) {
+                *rva = (uint32_t)(pc - s_image_base);
+                return (uint16_t)i;
+            }
+    }
+    for (i = 0; i < s_pmod.count; i++) {
+        uintptr_t b = s_pmod.mods[i].base;
+        if (pc >= b && pc - b < (uintptr_t)s_pmod.mods[i].size) {
+            *rva = (uint32_t)(pc - b);
+            return (uint16_t)i;
+        }
+    }
+    *rva = (uint32_t)(pc & 0xFFFFFFFFu);
+    return PERF_NO_MODULE;
 }
 
 void psx_perf_add_ticks(int stage, uint64_t ticks)
@@ -204,23 +490,31 @@ static void perf_finish(void)
         s_perf_bin = NULL;
     }
     if (s_perf_tsv) { fflush(s_perf_tsv); fclose(s_perf_tsv); s_perf_tsv = NULL; }
+    if (s_perf_mods) { fflush(s_perf_mods); fclose(s_perf_mods); s_perf_mods = NULL; }
+    if (s_perf_info) { fflush(s_perf_info); fclose(s_perf_info); s_perf_info = NULL; }
     LeaveCriticalSection(&s_perf_lock);
     timeEndPeriod((UINT)s_perf_period_ms);
 }
 
-static void perf_emit(uint32_t rva, int role, int in_pass, uint16_t sec)
+static void perf_emit(uintptr_t pc, int role, int in_pass, uint16_t sec)
 {
-    uint8_t rec[8];
+    uint8_t rec[PERF_SAMPLE_SIZE];
+    uint32_t rva = 0;
+    uint16_t mod = perf_module_for(pc, &rva);
     if ((s_perf_buf_len + sizeof rec) > sizeof s_perf_buf)
         return;   /* flushed at the next second boundary, never mid-suspend */
     rec[0] = (uint8_t)(rva & 0xFF);
     rec[1] = (uint8_t)((rva >> 8) & 0xFF);
     rec[2] = (uint8_t)((rva >> 16) & 0xFF);
     rec[3] = (uint8_t)((rva >> 24) & 0xFF);
-    rec[4] = (uint8_t)role;
-    rec[5] = (uint8_t)(in_pass ? 1u : 0u);
-    rec[6] = (uint8_t)(sec & 0xFF);
-    rec[7] = (uint8_t)(sec >> 8);
+    rec[4] = (uint8_t)(mod & 0xFF);
+    rec[5] = (uint8_t)(mod >> 8);
+    rec[6] = (uint8_t)role;
+    rec[7] = (uint8_t)(in_pass ? 1u : 0u);
+    rec[8] = (uint8_t)(sec & 0xFF);
+    rec[9] = (uint8_t)(sec >> 8);
+    rec[10] = 0;
+    rec[11] = 0;
     /* Only memcpy here: a fwrite would need the CRT lock that a suspended
      * thread may be holding. The sampler flushes after resuming them all. */
     memcpy(s_perf_buf + s_perf_buf_len, rec, sizeof rec);
@@ -235,9 +529,11 @@ static void perf_second_line(uint16_t sec, uint64_t now)
     uint64_t guest = 0, pacer = 0;
     uint64_t frames = perf_frames_read();
     double fps = 0.0, pct = 0.0, wall_ms = 0.0;
-    double emu_ms, wait_ms, audio_ms, present_ms, gpu_ms = 0.0, pthr_ms = 0.0;
+    double emu_ms, wait_ms, audio_ms, present_ms, gpu_ms, pthr_ms = 0.0;
+    double render_ms = 0.0, gl_ms;
     RtStats rs;
     PtStats ps;
+    PsxGlCounters gc;
 
     if (s_perf_last_wall && now > s_perf_last_wall) {
         double dt = (double)(now - s_perf_last_wall) / (double)s_perf_freq;
@@ -264,7 +560,7 @@ static void perf_second_line(uint16_t sec, uint64_t now)
     memset(&rs, 0, sizeof rs);
     rt_get_stats(&rs);
     if (rs.running && rs.render_busy_ns >= s_perf_last_render_ns)
-        gpu_ms = (double)(rs.render_busy_ns - s_perf_last_render_ns) / 1.0e6;
+        render_ms = (double)(rs.render_busy_ns - s_perf_last_render_ns) / 1.0e6;
     s_perf_last_render_ns = rs.render_busy_ns;
     memset(&ps, 0, sizeof ps);
     pt_get_stats(&ps);
@@ -272,18 +568,73 @@ static void perf_second_line(uint16_t sec, uint64_t now)
         pthr_ms = (double)(ps.present_ns - s_perf_last_pt_ns) / 1.0e6;
     s_perf_last_pt_ns = ps.present_ns;
 
+    /* x86d: GL work measured inside the renderer. When no render thread runs,
+     * every GL call happens on the emulation thread, so that time was counted
+     * as "juego" only; gpu(dibujo) now adds it (and gl_ms shows it apart). */
+    memset(&gc, 0, sizeof gc);
+    psx_perf_gl_snapshot(&gc);
+    {
+        PsxGlCounters d;   /* deltas of this second */
+        memset(&d, 0, sizeof d);
+        d.draws           = gc.draws           - s_perf_last_gl.draws;
+        d.tex_calls       = gc.tex_calls       - s_perf_last_gl.tex_calls;
+        d.tex_bytes       = gc.tex_bytes       - s_perf_last_gl.tex_bytes;
+        d.tex_ticks       = gc.tex_ticks       - s_perf_last_gl.tex_ticks;
+        d.buf_calls       = gc.buf_calls       - s_perf_last_gl.buf_calls;
+        d.buf_bytes       = gc.buf_bytes       - s_perf_last_gl.buf_bytes;
+        d.buf_ticks       = gc.buf_ticks       - s_perf_last_gl.buf_ticks;
+        d.read_calls      = gc.read_calls      - s_perf_last_gl.read_calls;
+        d.read_bytes      = gc.read_bytes      - s_perf_last_gl.read_bytes;
+        d.read_ticks      = gc.read_ticks      - s_perf_last_gl.read_ticks;
+        d.finish_calls    = gc.finish_calls    - s_perf_last_gl.finish_calls;
+        d.finish_ticks    = gc.finish_ticks    - s_perf_last_gl.finish_ticks;
+        d.flush_calls     = gc.flush_calls     - s_perf_last_gl.flush_calls;
+        d.flush_ticks     = gc.flush_ticks     - s_perf_last_gl.flush_ticks;
+        d.wait_calls      = gc.wait_calls      - s_perf_last_gl.wait_calls;
+        d.wait_ticks      = gc.wait_ticks      - s_perf_last_gl.wait_ticks;
+        d.fbo_changes     = gc.fbo_changes     - s_perf_last_gl.fbo_changes;
+        d.program_changes = gc.program_changes - s_perf_last_gl.program_changes;
+        d.swap_calls      = gc.swap_calls      - s_perf_last_gl.swap_calls;
+        d.swap_ticks      = gc.swap_ticks      - s_perf_last_gl.swap_ticks;
+        d.emu_ticks       = gc.emu_ticks       - s_perf_last_gl.emu_ticks;
+        s_perf_last_gl = gc;
+        gc = d;
+    }
+    gl_ms = (double)gc.emu_ticks * 1000.0 / (double)s_perf_freq;
+    gpu_ms = render_ms + gl_ms;
+
     double other_ms = wall_ms - (emu_ms + wait_ms + audio_ms + present_ms);
     if (other_ms < 0.0)
         other_ms = 0.0;
     if (s_perf_tsv && wall_ms > 0.0) {
         EnterCriticalSection(&s_perf_lock);
         fprintf(s_perf_tsv,
-                "%u\t%.2f\t%.1f\t%llu\t%llu\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\n",
+                "%u\t%.2f\t%.1f\t%llu\t%llu\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f"
+                "\t%llu\t%llu\t%.1f\t%llu\t%.1f\t%.1f\t%llu\t%.1f"
+                "\t%llu\t%llu\t%llu\t%.1f\t%llu\t%llu"
+                "\t%llu\t%.1f\t%.1f\n",
                 (unsigned)sec, fps, pct,
                 (unsigned long long)frames,
                 (unsigned long long)(frames - s_perf_last_frames),
                 emu_ms, gpu_ms, present_ms, wait_ms, audio_ms, other_ms,
-                gpu_ms, pthr_ms);
+                render_ms, pthr_ms,
+                (unsigned long long)gc.draws,
+                (unsigned long long)gc.tex_calls,
+                (double)gc.tex_bytes / 1024.0,
+                (unsigned long long)gc.buf_calls,
+                (double)gc.buf_bytes / 1024.0,
+                (double)gc.read_ticks * 1000.0 / (double)s_perf_freq,
+                (unsigned long long)gc.read_calls,
+                (double)gc.read_bytes / 1024.0,
+                (unsigned long long)gc.finish_calls,
+                (unsigned long long)gc.flush_calls,
+                (unsigned long long)gc.wait_calls,
+                (double)gc.wait_ticks * 1000.0 / (double)s_perf_freq,
+                (unsigned long long)gc.fbo_changes,
+                (unsigned long long)gc.program_changes,
+                (unsigned long long)gc.swap_calls,
+                (double)gc.swap_ticks * 1000.0 / (double)s_perf_freq,
+                gl_ms);
         fflush(s_perf_tsv);
         LeaveCriticalSection(&s_perf_lock);
     }
@@ -317,7 +668,7 @@ static void perf_open_files(void)
     wchar_t dir[MAX_PATH];
     DWORD n = GetModuleFileNameW(NULL, path, MAX_PATH);
     SYSTEMTIME st;
-    char tsv[PERF_HDR_SIZE + 64];
+    char tsv[512];
     DWORD i;
 
     InitializeCriticalSection(&s_perf_lock);
@@ -350,6 +701,18 @@ static void perf_open_files(void)
                    st.wSecond);
         sub[MAX_PATH + 7] = L'\0';
         s_perf_tsv = _wfopen(sub, L"wb");
+        _snwprintf(sub, MAX_PATH + 8,
+                   L"%lsperfil\\perfil_%04u%02u%02u_%02u%02u%02u_modulos.tsv",
+                   dir, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute,
+                   st.wSecond);
+        sub[MAX_PATH + 7] = L'\0';
+        s_perf_mods = _wfopen(sub, L"wb");
+        _snwprintf(sub, MAX_PATH + 8,
+                   L"%lsperfil\\perfil_%04u%02u%02u_%02u%02u%02u_info.txt",
+                   dir, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute,
+                   st.wSecond);
+        sub[MAX_PATH + 7] = L'\0';
+        s_perf_info = _wfopen(sub, L"wb");
     }
     if (!s_perf_bin) {
         fprintf(stderr,
@@ -358,24 +721,37 @@ static void perf_open_files(void)
         return;
     }
     memset(&s_perf_hdr, 0, sizeof s_perf_hdr);
-    memcpy(s_perf_hdr.magic, "PSXPRF1\0", 8);
-    s_perf_hdr.version = 1;
+    memcpy(s_perf_hdr.magic, "PSXPRF2\0", 8);
+    s_perf_hdr.version = 2;
     s_perf_hdr.header_size = PERF_HDR_SIZE;
     s_perf_hdr.image_base = (uint64_t)(uintptr_t)GetModuleHandleW(NULL);
     s_perf_hdr.qpc_freq = s_perf_freq;
     s_perf_hdr.start_unix = (uint64_t)time(NULL);
     s_perf_hdr.guest_hz_milli = (uint32_t)(s_perf_guest_hz * 1000.0 + 0.5);
     s_perf_hdr.period_us = (uint32_t)(s_perf_period_ms * 1000);
+    s_perf_hdr.sample_size = PERF_SAMPLE_SIZE;
     fwrite(&s_perf_hdr, 1, sizeof s_perf_hdr, s_perf_bin);
     fflush(s_perf_bin);
     if (s_perf_tsv) {
         snprintf(tsv, sizeof tsv,
                  "segundo\tfps\tjuego_pct\tcuadros\tcuadros_delta\t"
                  "emu_ms\tgpu_ms\tpresent_ms\tespera_ms\taudio_ms\totro_ms\t"
-                 "render_thr_ms\tpresent_thr_ms\n");
+                 "render_thr_ms\tpresent_thr_ms\t"
+                 "gl_draw\tgl_tex_calls\tgl_tex_kb\tgl_buf_calls\tgl_buf_kb\t"
+                 "gl_read_ms\tgl_read_calls\tgl_read_kb\t"
+                 "gl_finish_calls\tgl_flush_calls\tgl_wait_calls\tgl_wait_ms\t"
+                 "gl_fbo_changes\tgl_prog_changes\tgl_swap_calls\tgl_swap_ms\t"
+                 "gl_ms\n");
         fwrite(tsv, 1, strlen(tsv), s_perf_tsv);
         fflush(s_perf_tsv);
     }
+    if (s_perf_info) {
+        snprintf(tsv, sizeof tsv,
+                 "# perfil x86d: ficha del renderer y de los hilos\n");
+        fwrite(tsv, 1, strlen(tsv), s_perf_info);
+        fflush(s_perf_info);
+    }
+    perf_modules_refresh(0);
     s_perf_t0 = 0;
     atexit(perf_finish);
 }
@@ -454,8 +830,8 @@ static DWORD WINAPI sampler_main(LPVOID arg) {
 #elif defined(_M_ARM64) || defined(__aarch64__)
                 pc = (uintptr_t)ctx.Pc;
 #endif
-                if (pc >= s_image_base && !(s_perf_buf_len >= sizeof s_perf_buf))
-                    perf_emit((uint32_t)(pc - s_image_base), s_pt[k].role,
+                if (pc && !(s_perf_buf_len >= sizeof s_perf_buf))
+                    perf_emit(pc, s_pt[k].role,
                               g_psx_render_pass_active ? 1 : 0, sec);
             }
             ResumeThread(h);
@@ -466,6 +842,7 @@ static DWORD WINAPI sampler_main(LPVOID arg) {
             if (s_perf_sec != 0xFFFF)
                 perf_second_line(s_perf_sec, now);
             s_perf_sec = sec;
+            perf_modules_refresh(sec);
         }
         if (sec >= 60 && sec % 60 == 0 && sec != s_perf_last_flush_sec) {
             s_perf_last_flush_sec = sec;
@@ -518,6 +895,8 @@ void host_sampler_start(void) {
             s_perf_period_ms = (int)v;
     }
     perf_open_files();
+    s_perf_emu_tid = GetCurrentThreadId();
+    s_perf_emu_tid_set = 1;
     host_sampler_register_role(PSX_PERF_ROLE_EMU);
 #endif
     if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(),
@@ -597,6 +976,16 @@ void psx_perf_configure(uint64_t qpc_freq, double guest_hz) {
 void psx_perf_add_ticks(int stage, uint64_t ticks) {
     (void)stage; (void)ticks;
 }
+uint64_t psx_perf_now(void) { return 0; }
+void psx_perf_gl_draw(void) {}
+void psx_perf_gl_tex(uint64_t bytes, uint64_t ticks) { (void)bytes; (void)ticks; }
+void psx_perf_gl_buf(uint64_t bytes, uint64_t ticks) { (void)bytes; (void)ticks; }
+void psx_perf_gl_read(uint64_t bytes, uint64_t ticks) { (void)bytes; (void)ticks; }
+void psx_perf_gl_sync(int kind, uint64_t ticks) { (void)kind; (void)ticks; }
+void psx_perf_gl_state(int kind) { (void)kind; }
+void psx_perf_gl_swap(uint64_t ticks) { (void)ticks; }
+void psx_perf_gl_snapshot(PsxGlCounters *out) { if (out) memset(out, 0, sizeof *out); }
+void psx_perf_info(const char *key, const char *value) { (void)key; (void)value; }
 #endif
 
 int host_sampler_supported(void) { return s_supported; }

@@ -419,6 +419,23 @@ void psx_devices_mmio_sync(void) {
     }
 }
 
+/* F6b #1 (x86e): MMIO access whose register can neither observe nor re-arm a
+ * scheduled device (GPU GP0/GP1/GPUREAD/GPUSTAT, memory control, RAM size,
+ * expansion POST — the ranges are classified in memory.c mmio_pre_access()).
+ * Same contract as psx_devices_mmio_sync() for the parts that matter here:
+ * the deferred cycle batch is published first (so any cycle read is current)
+ * and a frozen guest time still ticks the freeze watchdog. The device catch-up
+ * itself is skipped: those registers do not read timer/CD/DMA/SIO/SPU state
+ * and do not change any device deadline, so every event keeps firing at its
+ * scheduled cycle through the deadline path — the state a normal instruction
+ * boundary already has. PSX_OPT_F6B=0 is honoured by the caller, which then
+ * uses the full psx_devices_mmio_sync(). Declared locally in memory.c: the
+ * shared header psx_cycles.h is part of the codegen hash and must not move. */
+void psx_devices_mmio_sync_fast(void) {
+    psx_cyc_batch_flush();
+    if (g_psx_guest_time_frozen) { psx_cycle_freeze_tick(); return; }
+}
+
 /* Exact per-charge path (legacy semantics). Used by PSX_COSIM builds and the
  * g_event_step_conservative diagnostic; also keeps the deadline-path state
  * coherent so the two can interleave (the runtime toggle flips mid-run). */

@@ -632,6 +632,112 @@ typedef struct {
 static StaticMatchCache s_static_match_cache[STATIC_MATCH_CACHE_CAP];
 static uint8_t s_static_match_victim[STATIC_MATCH_CACHE_SETS];
 
+/* ---- F6b #5 (x86e): page index for psx_overlay_resident_crc_at() ----------
+ * The resident-occupant scan walked all 16,384 cache entries on every external
+ * interpreter entry. Only entries whose [lo_min, hi_max) span covers the
+ * queried PC can matter, and those are the entries registered here: each 1 KiB
+ * page keeps the cache SLOT numbers whose span touches it. A query visits just
+ * that page's list instead of the whole table and reaches the same CRC /
+ * validity decision (the list is unordered; the walk keeps the smallest slot,
+ * which is what the linear scan's "first entry wins" resolves to).
+ *
+ * Maintenance: a slot is added after psx_overlay_static_code_matches() fills
+ * it, removed before the slot is cleared/reused, and the whole index is freed
+ * with the cache on the savestate resync. A page whose list cannot grow (OOM)
+ * is marked and its queries fall back to the exact linear walk.
+ *
+ * PSX_OPT_F6B=0 disables the index (every query uses the linear walk). */
+enum {
+    STATIC_INDEX_PAGE_SHIFT = 10,                    /* 1 KiB pages */
+    STATIC_INDEX_PAGES = (int)(PSX_MAIN_RAM_WINDOW_BYTES >> STATIC_INDEX_PAGE_SHIFT)
+};
+static uint16_t *s_static_index[STATIC_INDEX_PAGES];
+static uint16_t  s_static_index_n[STATIC_INDEX_PAGES];
+static uint16_t  s_static_index_cap[STATIC_INDEX_PAGES];
+#ifdef PSX_X86E_DEBUG
+uint64_t g_x86e_queries, g_x86e_probes;
+#endif
+static uint8_t   s_static_index_off[STATIC_INDEX_PAGES];
+
+static int static_index_enabled(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("PSX_OPT_F6B");
+        on = (e && e[0] == '0') ? 0 : 1;
+    }
+    return on;
+}
+
+/* Pages [first, last] touched by a cache entry's span. Empty span -> last <
+ * first (no page). */
+static void static_index_page_range(uint32_t slot, uint32_t *first, uint32_t *last) {
+    const StaticMatchCache *e = &s_static_match_cache[slot];
+    uint32_t lo = e->lo_min, hi = e->hi_max;          /* [lo, hi) */
+    if (hi <= lo || lo >= PSX_MAIN_RAM_WINDOW_BYTES) { *first = 1u; *last = 0u; return; }
+    if (hi > PSX_MAIN_RAM_WINDOW_BYTES) hi = PSX_MAIN_RAM_WINDOW_BYTES;
+    *first = lo >> STATIC_INDEX_PAGE_SHIFT;
+    *last  = (hi - 1u) >> STATIC_INDEX_PAGE_SHIFT;
+}
+
+static void static_index_remove(uint32_t slot) {
+    uint32_t first, last;
+    if (!static_index_enabled()) return;
+    static_index_page_range(slot, &first, &last);
+    for (uint32_t pg = first; pg <= last; pg++) {
+        uint16_t *list = s_static_index[pg];
+        uint32_t n = s_static_index_n[pg];
+        if (!list) continue;
+        for (uint32_t k = 0; k < n; k++) {
+            if (list[k] == (uint16_t)slot) {
+                list[k] = list[n - 1u];            /* unordered: fill the hole */
+                s_static_index_n[pg] = (uint16_t)(n - 1u);
+                break;
+            }
+        }
+    }
+}
+
+static void static_index_add(uint32_t slot) {
+    uint32_t first, last;
+    if (!static_index_enabled()) return;
+    static_index_page_range(slot, &first, &last);
+    for (uint32_t pg = first; pg <= last; pg++) {
+        uint32_t n;
+        if (s_static_index_off[pg]) continue;
+        n = s_static_index_n[pg];
+        if (n == (uint32_t)s_static_index_cap[pg]) {
+            uint32_t ncap = n ? n * 2u : 8u;
+            uint16_t *grown;
+            if (ncap > 0xFFFFu) ncap = 0xFFFFu;
+            grown = (uint16_t *)realloc(s_static_index[pg], ncap * sizeof(uint16_t));
+            if (!grown) {
+                /* Cannot keep this page's list complete: hand it back to the
+                 * exact linear walk. */
+                free(s_static_index[pg]);
+                s_static_index[pg] = NULL;
+                s_static_index_n[pg] = 0;
+                s_static_index_cap[pg] = 0;
+                s_static_index_off[pg] = 1;
+                continue;
+            }
+            s_static_index[pg] = grown;
+            s_static_index_cap[pg] = (uint16_t)ncap;
+        }
+        s_static_index[pg][n] = (uint16_t)slot;
+        s_static_index_n[pg] = (uint16_t)(n + 1u);
+    }
+}
+
+static void static_index_clear(void) {
+    for (uint32_t pg = 0; pg < (uint32_t)STATIC_INDEX_PAGES; pg++) {
+        free(s_static_index[pg]);
+        s_static_index[pg] = NULL;
+        s_static_index_n[pg] = 0;
+        s_static_index_cap[pg] = 0;
+        s_static_index_off[pg] = 0;
+    }
+}
+
 /* Main-RAM offset of a variant code range, through the one geometry contract
  * (psx_memory.h). Retail targets fold the 2nd-4th mirrors of the 8 MiB KSEG
  * decode window and expanded targets decode it uniquely -- the same fold the
@@ -692,7 +798,8 @@ int psx_overlay_static_code_matches(const uint32_t *lo_len_pairs,
             uint32_t way = s_static_match_victim[slot]++ & (STATIC_MATCH_CACHE_WAYS - 1u);
             entry = &s_static_match_cache[slot * STATIC_MATCH_CACHE_WAYS + way];
         }
-        /* A replacement must not inherit another variant's fast path. */
+        /* A replacement must not inherit another variant's fast path. The page
+         * index entry is dropped where the slot is refilled (below). */
         entry->ranges = NULL;
     }
 
@@ -729,6 +836,9 @@ int psx_overlay_static_code_matches(const uint32_t *lo_len_pairs,
     if (!matches) s_static_match_crc_misses++;
 
     if (entry) {
+        /* Drop the previous span from the page index before overwriting the
+         * slot (no-op for an empty slot), then register the new span. */
+        static_index_remove((uint32_t)(entry - s_static_match_cache));
         entry->ranges = lo_len_pairs;
         entry->count = count;
         entry->expected_crc = expected_crc;
@@ -736,6 +846,7 @@ int psx_overlay_static_code_matches(const uint32_t *lo_len_pairs,
         entry->matches = matches;
         entry->lo_min = lo_min;
         entry->hi_max = hi_max;
+        static_index_add((uint32_t)(entry - s_static_match_cache));
     }
     return matches;
 }
@@ -760,32 +871,74 @@ int psx_overlay_static_code_matches(const uint32_t *lo_len_pairs,
  * The CRC is the one the variant was compiled from, so it maps straight back
  * to a capture / .EMI section offline. Called only on EXTERNAL interp
  * entries; this diagnostic scan is outside the native dispatch hot path. */
+/* One candidate of the resident-CRC walk. The linear scan returned the first
+ * (lowest cache slot) validating entry, else the first spanning entry whose
+ * manifest CRC is non-zero. Both are reproduced by keeping the lowest slot per
+ * role, so the page index's unordered per-page lists give the same answer. */
+typedef struct {
+    uint32_t stale_slot;   /* lowest spanning slot with a non-zero CRC seen */
+    uint32_t stale_crc;
+    uint32_t valid_slot;   /* lowest slot whose watched pages still validate */
+    uint32_t valid_crc;
+} StaticResidentPick;
+
+static void static_resident_take(const StaticMatchCache *e, uint32_t slot,
+                                 uint32_t phys, StaticResidentPick *pick) {
+    if (!e->ranges || phys < e->lo_min || phys >= e->hi_max)
+        return;
+    if (e->expected_crc != 0u && slot < pick->stale_slot) {
+        pick->stale_slot = slot;
+        pick->stale_crc = e->expected_crc;
+    }
+    if (e->matches && slot < pick->valid_slot) {
+        uint32_t gen_sum = 0;
+        for (uint32_t k = 0; k < e->count; k++) {
+            uint32_t off = 0;
+            (void)static_range_offset(e->ranges[k * 2u], e->ranges[k * 2u + 1u], &off);
+            gen_sum += overlay_watch_pagegen_sum(off, e->ranges[k * 2u + 1u]);
+        }
+        if (gen_sum == e->gen_sum) {
+            pick->valid_slot = slot;
+            pick->valid_crc = e->expected_crc;
+        }
+    }
+}
+
 uint32_t psx_overlay_resident_crc_at(uint32_t phys, int *valid) {
-    uint32_t stale = 0;
+    StaticResidentPick pick;
     if (!psx_ram_resolve(phys, 1u, &phys)) {
         if (valid) *valid = 0;
         return s_last_crc;
     }
-    for (uint32_t i = 0; i < STATIC_MATCH_CACHE_CAP; i++) {
-        const StaticMatchCache *e = &s_static_match_cache[i];
-        if (!e->ranges || phys < e->lo_min || phys >= e->hi_max)
-            continue;
-        if (e->matches) {
-            uint32_t gen_sum = 0;
-            for (uint32_t k = 0; k < e->count; k++) {
-                uint32_t off = 0;
-                (void)static_range_offset(e->ranges[k * 2u], e->ranges[k * 2u + 1u], &off);
-                gen_sum += overlay_watch_pagegen_sum(off, e->ranges[k * 2u + 1u]);
-            }
-            if (gen_sum == e->gen_sum) {
-                if (valid) *valid = 1;
-                return e->expected_crc;
-            }
+    pick.stale_slot = 0xFFFFFFFFu;
+    pick.stale_crc = 0u;
+    pick.valid_slot = 0xFFFFFFFFu;
+    pick.valid_crc = 0u;
+    /* F6b #5: page index when it covers this PC (PSX_OPT_F6B!=0 and the page's
+     * list is usable), otherwise the exact linear walk. */
+    const uint32_t page = phys >> STATIC_INDEX_PAGE_SHIFT;
+    if (static_index_enabled() && page < (uint32_t)STATIC_INDEX_PAGES &&
+        !s_static_index_off[page] && s_static_index[page]) {
+        const uint32_t n = s_static_index_n[page];
+#ifdef PSX_X86E_DEBUG
+        g_x86e_queries++;
+        g_x86e_probes += n;
+#endif
+        for (uint32_t k = 0; k < n; k++) {
+            const uint32_t slot = s_static_index[page][k];
+            static_resident_take(&s_static_match_cache[slot], slot, phys, &pick);
         }
-        if (!stale) stale = e->expected_crc;
+    } else {
+        for (uint32_t i = 0; i < STATIC_MATCH_CACHE_CAP; i++) {
+            static_resident_take(&s_static_match_cache[i], i, phys, &pick);
+        }
+    }
+    if (pick.valid_slot != 0xFFFFFFFFu) {
+        if (valid) *valid = 1;
+        return pick.valid_crc;
     }
     if (valid) *valid = 0;
-    return stale ? stale : s_last_crc;
+    return pick.stale_crc ? pick.stale_crc : s_last_crc;
 }
 
 void overlay_loader_static_match_stats(uint64_t *rehashes,
@@ -3171,6 +3324,7 @@ void overlay_loader_resync_validation_after_restore(void)
 #ifdef PSX_HAS_OVERLAY_DISPATCH
     memset(s_static_match_cache, 0, sizeof(s_static_match_cache));
     memset(s_static_match_victim, 0, sizeof(s_static_match_victim));
+    static_index_clear();
 #endif
 }
 

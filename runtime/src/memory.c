@@ -1323,19 +1323,73 @@ static uint32_t mmio_read32_impl(uint32_t addr) {
     return 0;
 }
 
+/* ---- F6b #1: selective device catch-up at the MMIO chokepoint ------------
+ *
+ * psx_devices_mmio_sync() catches EVERY scheduled device (SIO, CDROM, DMA,
+ * timers, VBlank/IRQ) up to the current guest cycle before a register handler
+ * runs. Only a register that can observe a scheduled device, or re-arm one,
+ * needs that. Rule per range (0x1F80xxxx):
+ *
+ *   0x1F801000..0x1F80103F  memory control   : plain host register
+ *   0x1F801060..0x1F801063  RAM size         : plain host register
+ *   0x1F801810..0x1F801817  GPU GP0/GP1/GPUREAD/GPUSTAT : the GPU is NOT one
+ *       of the scheduled devices above. Command/data handlers update its state
+ *       inline; GP0/GP1 never read timer/CD/DMA/SIO/SPU state and never arm a
+ *       device event. Reads of GPUSTAT expose the GPU's own flags (plus LCF,
+ *       which the cycle-paced VBlank already toggled at its exact cycle).
+ *   0x1F802000..0x1F802FFF  expansion 2 / POST : no device state
+ *   -> all of the above: publish the deferred clock only
+ *      (psx_devices_mmio_sync_fast), no device catch-up.
+ *
+ *   Everything else (SIO 0x40-0x5F, I_STAT/I_MASK 0x70/0x74, DMA 0x80-0xFF,
+ *   timers 0x100-0x12F, CDROM 0x800-0x803, MDEC 0x820/0x824, SPU 0xC00-0xFFF,
+ *   and the open-bus tail) keeps the FULL catch-up: those handlers read device
+ *   state or re-arm a deadline. Conservative default.
+ *
+ * "Publish the clock only" is exactly the state any instruction boundary
+ * already has, so no value the guest reads and no IRQ moment changes.
+ * PSX_OPT_F6B=0 restores the full catch-up on every access (A/B escape). */
+extern void psx_devices_mmio_sync_fast(void); /* psx_cycles.c (header hashed) */
+
+static int mmio_needs_full_device_sync(uint32_t addr) {
+    if (addr >= 0x1F801810u && addr <= 0x1F801817u) return 0;  /* GPU */
+    if (addr >= 0x1F801000u && addr <= 0x1F80103Fu) return 0;  /* memory control */
+    if (addr >= 0x1F801060u && addr <= 0x1F801063u) return 0;  /* RAM size */
+    if (addr >= 0x1F802000u && addr <= 0x1F802FFFu) return 0;  /* expansion / POST */
+    return 1;
+}
+
+/* PSX_OPT_F6B=0 -> pre-F6b behavior for both optimizations (#1 and #5).
+ * Read once per translation unit; only the literal "0..." disables. */
+static int mmio_f6b_enabled(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("PSX_OPT_F6B");
+        on = (e && e[0] == '0') ? 0 : 1;
+    }
+    return on;
+}
+
+static void mmio_pre_access(uint32_t addr) {
+    if (!mmio_f6b_enabled() || mmio_needs_full_device_sync(addr))
+        psx_devices_mmio_sync();
+    else
+        psx_devices_mmio_sync_fast();
+}
+
 /* Thin wrapper: record the loaded value into the MMIO-READ trace ring AFTER the
  * single (side-effecting) read. Callers use mmio_read32; the body is _impl, so
  * the device read executes exactly once. */
 static uint32_t mmio_read32(uint32_t addr) {
     if (g_psx_render_pass_active && !render_pass_mmio_read_allowed(addr, 4)) return 0;
-    psx_devices_mmio_sync();
+    mmio_pre_access(addr);
     uint32_t v = mmio_read32_impl(addr);
     debug_server_trace_mmio_read(addr, v, 4);
     return v;
 }
 
 static void mmio_write32(uint32_t addr, uint32_t val) {
-    psx_devices_mmio_sync();
+    mmio_pre_access(addr);
     SHADOW_NOTE_MMIO();
     debug_server_trace_mmio_write(addr, val, 4);
     /* Memory control: 0x1F801000..0x1F801020 */
@@ -1451,14 +1505,14 @@ static uint16_t mmio_read16_impl(uint32_t addr) {
 
 static uint16_t mmio_read16(uint32_t addr) {
     if (g_psx_render_pass_active && !render_pass_mmio_read_allowed(addr, 2)) return 0;
-    psx_devices_mmio_sync();
+    mmio_pre_access(addr);
     uint16_t v = mmio_read16_impl(addr);
     debug_server_trace_mmio_read(addr, (uint32_t)v, 2);
     return v;
 }
 
 static void mmio_write16(uint32_t addr, uint16_t val) {
-    psx_devices_mmio_sync();
+    mmio_pre_access(addr);
     SHADOW_NOTE_MMIO();
     debug_server_trace_mmio_write(addr, (uint32_t)val, 2);
     /* Memory control: 0x1F801000..0x1F80103C — halfword lane RMW. */
@@ -1571,14 +1625,14 @@ static uint8_t mmio_read8_impl(uint32_t addr) {
 
 static uint8_t mmio_read8(uint32_t addr) {
     if (g_psx_render_pass_active && !render_pass_mmio_read_allowed(addr, 1)) return 0;
-    psx_devices_mmio_sync();
+    mmio_pre_access(addr);
     uint8_t v = mmio_read8_impl(addr);
     debug_server_trace_mmio_read(addr, (uint32_t)v, 1);
     return v;
 }
 
 static void mmio_write8(uint32_t addr, uint8_t val) {
-    psx_devices_mmio_sync();
+    mmio_pre_access(addr);
     SHADOW_NOTE_MMIO();
     debug_server_trace_mmio_write(addr, (uint32_t)val, 1);
     /* Memory control: 0x1F801000..0x1F80103C — byte lane RMW. Tomba2's late
