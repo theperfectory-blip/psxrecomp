@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <cstring>
+#ifdef PSX_PERF_FILE
+#include "host_sampler.h"   /* x86b: register SDL's audio thread */
+#endif
 
 #if defined(PSX_SDL3)
 
@@ -13,6 +16,13 @@ static void SDLCALL psx_sdl3_audio_feed(
     void *, SDL_AudioStream *stream, int additional_amount, int)
 {
     Uint8 buffer[16384];
+#ifdef PSX_PERF_FILE
+    static bool perf_registered = false;
+    if (!perf_registered) {
+        perf_registered = true;   /* this callback runs on SDL's audio thread */
+        host_sampler_register_role(PSX_PERF_ROLE_AUDIO);
+    }
+#endif
     while (s_audio_callback && additional_amount > 0) {
         const int chunk = std::min(additional_amount, (int)sizeof(buffer));
         s_audio_callback(s_audio_userdata, buffer, chunk);

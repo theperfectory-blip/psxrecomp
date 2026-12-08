@@ -4298,6 +4298,10 @@ static void runtime_perf_init() {
     g_runtime_perf.initialized = true;
     const char *enabled = std::getenv("PSX_RUNTIME_PERF_DIAG");
     g_runtime_perf.enabled = enabled && enabled[0] && enabled[0] != '0';
+#ifdef PSX_PERF_FILE
+    /* x86b: the session profiler needs the guest/pacer split every second. */
+    g_runtime_perf.enabled = true;
+#endif
     if (!g_runtime_perf.enabled) return;
 
     g_runtime_perf.frequency = SDL_GetPerformanceFrequency();
@@ -4444,6 +4448,29 @@ static void runtime_perf_section_end(uint64_t start, uint64_t *total) {
     uint64_t end = SDL_GetPerformanceCounter();
     if (end >= start) *total += end - start;
 }
+
+#ifdef PSX_PERF_FILE
+/* x86b session profiler (host_sampler.c): guest execution and pacer ticks. */
+extern "C" void psx_perf_main_stats(uint64_t *guest_ticks,
+                                    uint64_t *pacer_ticks) {
+    runtime_perf_init();
+    if (guest_ticks) *guest_ticks = g_runtime_perf.guest_work_ticks;
+    if (pacer_ticks) *pacer_ticks = g_runtime_perf.pacer_ticks;
+}
+
+/* Counts the whole presentation half of the frame (GPU upload, copy, swap)
+ * into the profiler's PRESENT stage. The destructor runs on every return. */
+class PsxPerfPresentScope {
+public:
+    PsxPerfPresentScope() : start_(SDL_GetPerformanceCounter()) {}
+    ~PsxPerfPresentScope() {
+        uint64_t end = SDL_GetPerformanceCounter();
+        if (end >= start_) psx_perf_add_ticks(PSX_PERF_STAGE_PRESENT, end - start_);
+    }
+private:
+    uint64_t start_;
+};
+#endif
 
 /* Frame-rate readout available in EVERY product, release included.
  *
@@ -8849,8 +8876,16 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
      * Rollback resim: skip host audio pump (uncapped frames) so SPU/CD audio
      * paths cannot fork peers during the episode window. */
     if (!psx_netplay_is_resimulating() && !psx_selfcheck_resim_active()) {
+#ifdef PSX_PERF_FILE
+        const uint64_t psx_audio_t0 = SDL_GetPerformanceCounter();
+#endif
         sdl_audio_update(fmv_skip_active,
                          turbo_loads_active && g_turbo_audio_sink_enabled);
+#ifdef PSX_PERF_FILE
+        const uint64_t psx_audio_t1 = SDL_GetPerformanceCounter();
+        if (psx_audio_t1 >= psx_audio_t0)
+            psx_perf_add_ticks(PSX_PERF_STAGE_AUDIO, psx_audio_t1 - psx_audio_t0);
+#endif
     }
 #endif
 
@@ -9077,6 +9112,12 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
             latency_ring_restamp_input();
         }
     }
+
+#ifdef PSX_PERF_FILE
+    /* Everything from here to the end of the body is presentation work
+     * (depth24 hold, renderer upload/draw, swap); early returns included. */
+    PsxPerfPresentScope psx_present_scope;
+#endif
 
     /* Depth24 GP1(07h) retarget (MotK intro→crawl): keep the prior Swap for a
      * few vblanks so stale trailing VRAM never flashes on the right edge.
@@ -19275,13 +19316,20 @@ session_reboot:
         std::atexit(game_options_save_now);
 #ifndef PSX_NO_DEBUG_TOOLS
         debug_server_init(debug_port);
-        /* diag1: the 1 kHz SuspendThread profiler is opt-in; `host_profile`
-         * (or PSX_HOST_SAMPLER=1) starts it on request. */
-        if (host_sampler_autostart())
-            host_sampler_start();   /* this is the emulation thread */
 #else
         (void)debug_port;
 #endif
+#ifdef PSX_PERF_FILE
+        /* x86b: frequency and guest refresh rate before the sampler opens its
+         * file; the emulation thread registers itself inside the start call. */
+        psx_perf_configure((uint64_t)SDL_GetPerformanceFrequency(),
+                           guest_video_standard_hz());
+#endif
+        /* diag1: the 1 kHz SuspendThread profiler is opt-in; `host_profile`
+         * (or PSX_HOST_SAMPLER=1) starts it on request. PSX_PERF_FILE builds
+         * always start it. */
+        if (host_sampler_autostart())
+            host_sampler_start();   /* this is the emulation thread */
 #ifdef PSX_COSIM
         cosim_init();  /* first-divergence oracle server */
 #endif

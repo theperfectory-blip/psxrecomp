@@ -7,6 +7,9 @@
 #include "present_thread.h"
 
 #include <string.h>
+#ifdef PSX_PERF_FILE
+#include "host_sampler.h"   /* x86b: register this thread with the profiler */
+#endif
 
 #ifdef _WIN32
 #  define WIN32_LEAN_AND_MEAN
@@ -68,6 +71,9 @@ static int s_pt_inited = 0;
 
 static void *present_loop(void) {
     int ok = P.cfg.ctx(P.cfg.user, 1);
+#ifdef PSX_PERF_FILE
+    host_sampler_register_role(PSX_PERF_ROLE_PRESENT);
+#endif
     mtx_lock(&P.mtx);
     P.init_done = 1;
     P.init_ok = ok;

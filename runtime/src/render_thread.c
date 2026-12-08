@@ -10,6 +10,9 @@
  * can never fall between a check and a wait. */
 
 #include "render_thread.h"
+#ifdef PSX_PERF_FILE
+#include "host_sampler.h"   /* x86b: register this thread with the profiler */
+#endif
 
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -204,6 +207,9 @@ static void *render_main(void *arg)
 {
     (void)arg;
     t_render = 1;
+#ifdef PSX_PERF_FILE
+    host_sampler_register_role(PSX_PERF_ROLE_RENDER);
+#endif
     R.ctx(R.user, 1);
     uint64_t r = atomic_load(&R.rpos);
     int have_ctx = 1;

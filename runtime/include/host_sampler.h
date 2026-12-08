@@ -30,6 +30,32 @@ uint64_t host_sampler_image_base(void);
 /* Sample `seq`, if it is still in the ring. */
 int host_sampler_get(uint64_t seq, HostSample *out);
 
+#ifdef PSX_PERF_FILE
+/* ---- Whole-session profiler (-DPSX_PERF_FILE=ON, tarea x86b) -------------
+ * Writes perfil/perfil_FECHA.bin (header + one 8-byte sample per registered
+ * thread every 1-2 ms) and perfil_FECHA.tsv (one line per second with the
+ * frame-stage split) next to the exe. Off in every other build: the
+ * declarations below only exist when the option is compiled in. */
+#define PSX_PERF_ROLE_EMU     0
+#define PSX_PERF_ROLE_RENDER  1
+#define PSX_PERF_ROLE_PRESENT 2
+#define PSX_PERF_ROLE_AUDIO   3
+
+#define PSX_PERF_STAGE_EMU     0
+#define PSX_PERF_STAGE_GPU     1
+#define PSX_PERF_STAGE_PRESENT 2
+#define PSX_PERF_STAGE_WAIT    3
+#define PSX_PERF_STAGE_AUDIO   4
+#define PSX_PERF_STAGE_OTHER   5
+
+/* Call from any thread that should be sampled. Idempotent per thread. */
+void host_sampler_register_role(int role);
+/* Frequency of the frame-stage tick source and the guest refresh rate. */
+void psx_perf_configure(uint64_t qpc_freq, double guest_hz);
+/* Add ticks spent in `stage` on the calling (emulation) thread. */
+void psx_perf_add_ticks(int stage, uint64_t ticks);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

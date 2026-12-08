@@ -99,6 +99,15 @@ endif()
 option(PSX_VOLUNTEER_SAMPLING
     "Build the volunteer RAM sampler (--muestreo) without the debug tools" OFF)
 
+# PSX_PERF_FILE: whole-session host profiler for a slow machine (x86b).
+# Compiles the sampler from host_sampler.c into a PSX_DEBUG_TOOLS=OFF build and
+# makes it write perfil/perfil_FECHA.bin (per-thread instruction-pointer
+# samples) plus perfil_FECHA.tsv (one line per second with FPS, game % and the
+# frame-stage split) next to the exe. Off by default: every other build keeps
+# the plain release runtime unchanged. Windows only (SuspendThread).
+option(PSX_PERF_FILE
+    "Write a whole-session host profile (perfil/perfil_FECHA.bin) next to the exe" OFF)
+
 # A title may opt in only after auditing every trusted media preparer used by
 # its mod commit. Older recomp-ui pins ignore this capability and remain sync.
 option(PSX_LAUNCHER_MOD_COMMIT_WORKER_SAFE
@@ -2193,6 +2202,10 @@ function(psxrecomp_add_runtime_target target)
         # PSX_NO_DEBUG_TOOLS above still strips the whole TCP server.
         target_compile_definitions(${target} PRIVATE PSX_VOLUNTEER_SAMPLING=1)
     endif()
+    if(PSX_PERF_FILE)
+        # x86b: sampler + session files; works with PSX_DEBUG_TOOLS=OFF.
+        target_compile_definitions(${target} PRIVATE PSX_PERF_FILE=1)
+    endif()
 
     if(PSXRECOMP_HAS_RECOMP_NET)
         target_compile_definitions(${target} PRIVATE PSX_HAS_RECOMP_NET=1)
@@ -2313,6 +2326,10 @@ function(psxrecomp_add_runtime_target target)
         # iphlpapi: GetAdaptersAddresses in the launcher's netplay
         # local-address discovery (MSVC does not link it implicitly).
         target_link_libraries(${target} PRIVATE ws2_32 iphlpapi dbghelp comdlg32 opengl32)
+        if(PSX_PERF_FILE)
+            # timeBeginPeriod: Win7 SP1 has no high-resolution waitable timer.
+            target_link_libraries(${target} PRIVATE winmm)
+        endif()
         # Newer mingw-w64 maps clock_gettime → clock_gettime64 in libwinpthread.
         # Link it even when netplay code prefers Win32 clocks, so any residual
         # POSIX time refs (third-party / debug tools) resolve under -static.
