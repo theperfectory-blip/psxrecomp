@@ -40,6 +40,13 @@ enum { DMA_MO_NONE = 0, DMA_MO_OK, DMA_MO_COMPETE, DMA_MO_NOTREADY,
        DMA_MO_ACCUM, DMA_MO_NOWORDS, DMA_MO_END };
 int  dma_mdec_out_fast_probe(uint32_t window, uint32_t *first, uint32_t *nwords);
 void dma_mdec_out_fast_run(uint32_t window, uint32_t n);
+#ifndef DMA_MDEC_OUT_CYCLES_PER_WORD
+#define DMA_MDEC_OUT_CYCLES_PER_WORD 14u   /* igual que dma.c */
+#endif
+int  dma_mdec_out_skip_limits(uint32_t *max_window, uint32_t *lo, uint32_t *hi);
+int  dma_mdec_out_virtual(uint32_t window, uint32_t *rem, uint32_t *acc,
+                          uint32_t *madr, int32_t *step);
+extern uint64_t g_f6b_ch1_store_count;   /* escrituras de ch1 (ambas rutas) */
 #ifdef PSX_PERF_FILE
 uint32_t dma_perf_mdec_out_words(void);
 #endif

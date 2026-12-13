@@ -2244,9 +2244,26 @@ void psx_interrupt_account_skipped_checks(uint32_t n) {
     s_irq_path_fast_none += n;
 }
 
+extern uint32_t g_f6b_vs_watch;
+extern void psx_f6b_vs_note(CPUState *cpu, uint32_t pc, int clean);
+
+void psx_f6b_vs_account(uint32_t pc) {
+    psx_interrupt_account_skipped_checks(1);
+    if (g_idle_skip_enabled > 0) {
+        s_last_interrupt_check_pc = pc;
+        s_last_interrupt_check_cycle = psx_get_cycle_count();
+    }
+}
+
 void psx_check_interrupts_at(CPUState* cpu, uint32_t resume_pc) {
     PERF_DEVICE(irq_at);
     PERF_BLOCK(resume_pc);
+    if (g_f6b_vs_watch && (g_f6b_vs_watch == 2u || resume_pc == 0x80044BBCu)) {
+        psx_cyc_batch_flush();
+        psx_f6b_vs_note(cpu, resume_pc, !in_exception && !s_defer_switch_pending &&
+            !g_dirty_safe_resume_pc && !(i_stat & i_mask) &&
+            !(cpu->cop0[COP0_CAUSE] & cpu->cop0[COP0_SR] & 0x0300u));
+    }
     if (g_f6b_st_watch && (g_f6b_st_watch == 2u || resume_pc == 0x800E1624u)) {
         psx_cyc_batch_flush(); /* idempotente: el chequeo de abajo lo hace igual */
         psx_f6b_st_note(cpu, resume_pc,

@@ -28,9 +28,16 @@
     X(mo_gap_n) X(mo_gap_cycles) X(mo_gap_le14) X(mo_gap_15_28) \
     X(mo_gap_29_100) X(mo_gap_gt100) \
     X(st_laps) X(st_pred) X(st_skip) X(st_skip_n) \
-    X(st_skip_cyc) X(st_pred_ok) X(st_pred_bad) X(st_rej_env) \
-    X(st_rej_code) X(st_rej_irq) X(st_rej_seq) X(st_rej_state) \
-    X(st_rej_dead) X(st_rej_s0) X(st_rej_maint) X(st_svc) X(st_words)
+    X(st_skip_cyc) X(st_pred_ok) X(st_pred_bad) X(st_pred_abort) \
+    X(st_pred_chk) X(st_skip_dma) X(st_only_ch1) X(st_rej_env) \
+    X(st_rej_code) X(st_rej_irq) X(st_rej_seq) X(st_rej_regs) \
+    X(st_rej_load) X(st_rej_cache) X(st_rej_cyc) X(st_rej_mmio) \
+    X(st_rej_store) X(st_rej_dead) X(st_rej_s0) X(st_rej_maint) \
+    X(st_rej_dma) X(st_rej_probe) X(st_rej_dest) X(st_svc) X(st_words) \
+    X(vs_eligible) X(vs_pred) X(vs_pred_ok) X(vs_pred_bad) X(vs_pred_abort) \
+    X(vs_skip) X(vs_skip_cyc) X(vs_writes) X(vs_rej_irq) X(vs_rej_env) \
+    X(vs_rej_addr) X(vs_rej_code) X(vs_rej_value) X(vs_rej_seq) X(vs_rej_store) \
+    X(vs_rej_event) X(vs_rej_mid) X(vs_rej_state) X(vs_rej_dead) X(vs_rej_maint) X(vs_rej_budget)
 #define PERF_ID(name) PERF_##name,
 enum PerfDeviceCounter { PSX_DEVICE_COUNTERS(PERF_ID) PERF_COUNT };
 #undef PERF_ID

@@ -2046,6 +2046,9 @@ void psx_write_word(uint32_t addr, uint32_t val) {
     s_ls_op_active = 0;
 }
 static void psx_write_word_raw(uint32_t addr, uint32_t val) {
+    extern CPUState *g_f6b_vs_store_cpu;
+    extern void psx_f6b_vs_store(uint32_t addr, uint32_t value, int dma);
+    if (g_f6b_vs_store_cpu) psx_f6b_vs_store(addr, val, g_dma_exec_depth);
     g_guest_store_count++;
     /* (pgxp) CPU stores carry their shadow through the PGXP_STORE hook;
      * DMA and host stores drop it below (pgxp_untracked_store). */

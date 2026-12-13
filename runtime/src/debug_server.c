@@ -274,10 +274,29 @@ static uint8_t *s_fp_previous;
 static uint32_t s_fp_first, s_fp_next, s_fp_last;
 static int s_fp_error;
 
+/* astra5 paso 1: totales de la espera F6b al inicio y al fin de la captura
+ * (psx_f6b_st_totals: vueltas, saltos, predicciones, escrituras de ch1). */
+extern void psx_f6b_st_totals(uint64_t out[8]);
+static uint64_t s_f6b_t0[8], s_f6b_t1[8];
+static int s_f6b_closed;
+extern void psx_f6b_vs_totals(uint64_t out[8]);
+static uint64_t s_vs_t0[8], s_vs_t1[8];
+
+static void fp_f6b_arr(char *dst, size_t cap, const uint64_t *v)
+{
+    size_t p = (size_t)snprintf(dst, cap, "[");
+    for (int i = 0; i < 8 && p < cap; i++)
+        p += (size_t)snprintf(dst + p, cap - p, "%s%llu", i ? "," : "", (unsigned long long)v[i]);
+    if (p < cap) snprintf(dst + p, cap - p, "]");
+}
+
 static void fp_close_ram(int failed)
 {
     if (fclose(s_fp_file) != 0) failed = 1;
     s_fp_file = NULL;
+    psx_f6b_st_totals(s_f6b_t1);
+    psx_f6b_vs_totals(s_vs_t1);
+    s_f6b_closed = 1;
     free(s_fp_previous);
     s_fp_previous = NULL;
     s_fp_error = failed;
@@ -286,7 +305,11 @@ static void fp_close_ram(int failed)
 static void fp_record_ram(const FpEntry *e)
 {
     extern uint8_t *memory_get_ram_ptr(void);
-    if (e->frame < s_fp_first) return;
+    if (e->frame < s_fp_first) {
+        /* Exclude the arm-to-start margin from the VSync activity proof. */
+        if (e->frame + 1u == s_fp_first) psx_f6b_vs_totals(s_vs_t0);
+        return;
+    }
     if (e->frame != s_fp_next || !g_psx_diag_store || e->fp.quiet_count ||
         psx_ram_live_bytes() != FP_RAM_BYTES) {
         fp_close_ram(1);
@@ -5645,6 +5668,9 @@ static void handle_frame_fingerprint(int id, const char *json)
         s_fp_first = s_fp_next = (uint32_t)flo;
         s_fp_last = (uint32_t)fhi;
         s_fp_error = 0;
+        psx_f6b_st_totals(s_f6b_t0);
+        psx_f6b_vs_totals(s_vs_t0);
+        s_f6b_closed = 0;
         send_fmt("{\"id\":%d,\"ok\":true,\"ram_file\":\"%s\"}", id, file);
         return;
     }
@@ -5659,13 +5685,25 @@ static void handle_frame_fingerprint(int id, const char *json)
     uint32_t avail = (s_fp_total < FP_RING_CAP) ? (uint32_t)s_fp_total : FP_RING_CAP;
     uint32_t start = (s_fp_total < FP_RING_CAP) ? 0 : s_fp_head;
 
-    size_t BUF = 512 + (size_t)count * FP_JSON_ENTRY_MAX;
+    size_t BUF = 1536 + (size_t)count * FP_JSON_ENTRY_MAX;
     char *out = (char *)malloc(BUF);
     if (!out) { send_err(id, "oom"); return; }
     size_t pos = 0;
+    uint64_t vs_now[8];
+    char vs_t0[256], vs_t1[256];
+    psx_f6b_vs_totals(vs_now);
+    fp_f6b_arr(vs_t0, sizeof vs_t0, s_vs_t0);
+    fp_f6b_arr(vs_t1, sizeof vs_t1, s_f6b_closed ? s_vs_t1 : vs_now);
+    uint64_t f6b_now[8];
+    char f6b_t0[256], f6b_t1[256];
+    psx_f6b_st_totals(f6b_now);
+    fp_f6b_arr(f6b_t0, sizeof f6b_t0, s_f6b_t0);
+    fp_f6b_arr(f6b_t1, sizeof f6b_t1, s_f6b_closed ? s_f6b_t1 : f6b_now);
     pos += snprintf(out + pos, BUF - pos,
-                    "{\"id\":%d,\"ok\":true,\"total\":%llu,\"available\":%u,\"entries\":[",
-                    id, (unsigned long long)s_fp_total, avail);
+                    "{\"id\":%d,\"ok\":true,\"total\":%llu,\"available\":%u,"
+                    "\"f6b_st\":{\"t0\":%s,\"t1\":%s},"
+                    "\"f6b_vs\":{\"t0\":%s,\"t1\":%s},\"entries\":[",
+                    id, (unsigned long long)s_fp_total, avail, f6b_t0, f6b_t1, vs_t0, vs_t1);
     int emitted = 0;
     for (uint32_t i = 0; i < avail && emitted < count; i++) {
         FpEntry *e = &s_fp_ring[(start + i) % FP_RING_CAP];

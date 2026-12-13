@@ -215,8 +215,12 @@ def capture_strong(args):
         n += 1
     if n != args.frames:
         sys.exit(".ram con %d cuadros, se esperaban %d" % (n, args.frames))
+    # f6b_st: totales de saltos de la sesion (t0 al abrir la captura, t1 al cerrarla);
+    # [laps, skip_n, skip_laps, pred_ok, pred_bad, pred_abort, only_ch1, palabras ch1]
     out = {"port": args.port, "slot": args.slot, "frame_start": start, "frame_end": end,
            "frames_captured": n, "rows": entries,
+           "f6b_st": r.get("f6b_st"),
+           "f6b_vs": r.get("f6b_vs"),
            "ram_file": os.path.basename(dst), "ram_format": "f6b_ram_v1"}
     with open(args.out, "w", encoding="utf-8") as fh:
         json.dump(out, fh, indent=1)

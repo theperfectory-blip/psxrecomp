@@ -68,6 +68,7 @@ typedef struct {
     uint32_t chcr;  /* +0x08: Channel control */
 } DMAChannel;
 
+extern uint64_t g_f6b_ch1_store_count;   /* definido abajo (astra5 paso 2) */
 static DMAChannel channels[7];
 
 typedef struct {
@@ -710,6 +711,7 @@ static void advance_mdec_channel(int ch, uint32_t cycles) {
             } else {
                 if (!mdec_dma_read_ready()) break;
                 g_dma_cur_madr = addr;
+                g_f6b_ch1_store_count++;
                 psx_write_word(addr, mdec_dma_read_word());
             }
 
@@ -1300,6 +1302,69 @@ uint32_t dma_cycles_to_internal_event(void) {
     return best;
 }
 
+/* F6b astra5 paso 2: palabras escritas por ch1 (MDEC->RAM) por ambas rutas.
+ * Contador propio: no toca g_guest_store_count. */
+uint64_t g_f6b_ch1_store_count = 0;
+
+/* F6b astra5 paso 3: limites para saltar mientras ch1 vuelca el MDEC. Consulta
+ * pura, mismas precondiciones que dma_mdec_out_fast_probe salvo la ventana.
+ * Devuelve 1 si la transferencia es plana. *max_window = mayor ventana (desde
+ * el reloj de dispositivos) que el probe acepta: 14*cap+13-acumulado, con cap =
+ * palabras antes del vaciado o del fin de canal. [*lo,*hi] = tramo de RAM que
+ * aun puede escribir (sin vuelta de RAM); 0 si el tramo da la vuelta. */
+int dma_mdec_out_skip_limits(uint32_t *max_window, uint32_t *lo, uint32_t *hi) {
+    const DMAAsyncChannel *a = &mdec_async[1];
+    if (!a->active || a->remaining_words == 0 ||
+        !((channels[1].chcr >> 24) & 1u) || !channel_enabled(1) ||
+        (channels[1].chcr & 1u) != 0u)
+        return 0;
+    if (mdec_async[0].active || cdrom_async.active || gpu_linked_list.active)
+        return 0;
+    for (int ch = 0; ch < 7; ch++)
+        if (delayed_complete[ch].active) return 0;
+    if (!mdec_dma_read_ready()) return 0;
+    if (a->cycles_accum >= DMA_MDEC_OUT_CYCLES_PER_WORD) return 0;
+    uint32_t cap = mdec_dma_out_words_before_drain();
+    if (a->remaining_words - 1u < cap) cap = a->remaining_words - 1u;
+    /* probe acepta n = (acumulado+W)/14 <= cap  <=>  W <= 14*cap + 13 - acumulado */
+    *max_window = 14u * cap + 13u - a->cycles_accum;
+    const uint32_t rem = a->remaining_words;
+    const int64_t addr = (int64_t)DMA_RAM_ADDR(channels[1].madr);
+    const int64_t span = 4 * (int64_t)(rem - 1u);
+    const int neg = ((channels[1].chcr >> 1) & 1u) != 0u;
+    const int64_t l = neg ? addr - span : addr;
+    const int64_t h = (neg ? addr : addr + span) + 3;
+    if (l < 0 || h >= 0x200000) return 0;
+    *lo = (uint32_t)l;
+    *hi = (uint32_t)h;
+    return 1;
+}
+
+/* F6b astra5 paso 4 (solo lectura): estado de ch1 MDEC->RAM avanzado `window`
+ * ciclos sin servir (window 0 = estado servido). Devuelve 0 si no se puede
+ * predecir (competencia, listo a medias, acumulado >= 14 o fin de canal). */
+int dma_mdec_out_virtual(uint32_t window, uint32_t *rem, uint32_t *acc,
+                         uint32_t *madr, int32_t *step) {
+    const DMAAsyncChannel *a = &mdec_async[1];
+    *step = ((channels[1].chcr >> 1) & 1u) ? -4 : 4;
+    if (!a->active || a->remaining_words == 0) {
+        *rem = 0; *acc = 0; *madr = DMA_RAM_ADDR(channels[1].madr);
+        return 1;
+    }
+    uint32_t first = 0, n = 0;
+    switch (dma_mdec_out_fast_probe(window, &first, &n)) {
+    case DMA_MO_OK:
+    case DMA_MO_NOWORDS: break;
+    default: return 0;
+    }
+    uint32_t addr = DMA_RAM_ADDR(channels[1].madr);
+    for (uint32_t j = 0; j < n; j++) addr = DMA_RAM_ADDR((addr + (uint32_t)*step));
+    *rem = a->remaining_words - n;
+    *acc = a->cycles_accum + window - n * DMA_MDEC_OUT_CYCLES_PER_WORD;
+    *madr = addr;
+    return 1;
+}
+
 /* ---- F6b: MDEC DMA-out fast path (astra3 section 1, option (a)+(c)) ----------
  * Pure query (no side effects). For a service window of `window` cycles on a
  * plain ch1 (MDEC -> RAM) transfer, report how many words fall due and when the
@@ -1352,6 +1417,7 @@ void dma_mdec_out_fast_run(uint32_t window, uint32_t n) {
     for (uint32_t j = 0; j < n; j++, off += cpw) {
         psx_cycle_count = base + off;
         g_dma_cur_madr = addr;
+        g_f6b_ch1_store_count++;
         psx_write_word(addr, mdec_dma_read_word());
         addr = DMA_RAM_ADDR((addr + addr_step));
     }
