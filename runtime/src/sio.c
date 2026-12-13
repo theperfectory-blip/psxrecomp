@@ -12,6 +12,7 @@
  *   - IRQ delivery via i_stat bit-set (same as timers/dma)
  */
 
+#include "perf_devices.h"
 #include "sio.h"
 #include "psx_bss.h"
 #include "memcard.h"
@@ -948,6 +949,7 @@ void sio_init(void) {
  * nearest armed countdown: shift-complete, pending ack, or the pad/card IRQ
  * delivery countdown. See PRECISE_IRQ_SLICE.md. */
 uint32_t sio_cycles_to_irq(uint32_t i_mask) {
+    PERF_DEVICE(q_sio);
     if (!(i_mask & (1u << 7))) return 0xFFFFFFFFu;   /* IRQ_SIO0 masked */
     uint32_t best = 0xFFFFFFFFu;
     if (sio_irq_pending && sio_irq_countdown > 0 && (uint32_t)sio_irq_countdown < best)

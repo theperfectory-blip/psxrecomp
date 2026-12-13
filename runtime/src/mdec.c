@@ -984,6 +984,14 @@ int mdec_dma_read_ready(void) {
     return mdec.output_pos < mdec.output_size;
 }
 
+/* How many DMA output words can be read right now without draining the output
+ * buffer (the read that drains it calls clear_output() and may unblock the
+ * input side). Pure query; used by the F6b MDEC-out fast path. */
+uint32_t mdec_dma_out_words_before_drain(void) {
+    if (mdec.output_pos >= mdec.output_size) return 0u;
+    return (mdec.output_size - mdec.output_pos - 1u) / 4u;
+}
+
 void mdec_debug_get_state(MDECDebugState *out) {
     if (!out) return;
     out->command = mdec.command;

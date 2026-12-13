@@ -1,5 +1,6 @@
 /* psx_cycles.c — PSX guest CPU cycle clock. */
 
+#include "perf_devices.h"
 #include "psx_cycles.h"
 #include "psx_cycle_freeze.h"
 #include "cpu_state.h"
@@ -209,6 +210,7 @@ void psx_event_step_conservative_env_init(void) {
 }
 
 static void advance_devices(uint32_t c) {
+    PERF_DEVICE(advances);
     psx_cycle_count += (uint64_t)c;
     sio_advance(c);
     cdrom_advance(c);
@@ -289,6 +291,32 @@ static void psx_cycle_sample_check(uint64_t target) {
  * Zero means that the next charge must visit psx_advance_cycles(). */
 uint64_t g_psx_cycle_fast_limit = 0;
 
+#ifdef PSX_PERF_FILE
+/* Only a published deadline can trigger a service. Replay probes inside
+ * that service and early MMIO syncs must not count as expired deadlines. */
+static enum PerfDeviceCounter perf_nearest, perf_published;
+static uint32_t perf_period;
+static uint64_t perf_deadline;
+
+static void perf_service(uint64_t target) {
+    PERF_DEVICE(svc);
+    if (!psx_next_service_cycle) {
+        PERF_DEVICE(svc_dirty);
+    } else if (target < psx_next_service_cycle) {
+        PERF_DEVICE(svc_early);
+    } else if (perf_deadline != psx_next_service_cycle) {
+        PERF_DEVICE(svc_unknown);
+    } else {
+        perf_device_add(perf_published, 1);
+        perf_device_add(PERF_due_cycles, perf_period);
+        perf_device_add(perf_period == 1 ? PERF_due_1 :
+                        perf_period < 16 ? PERF_due_2_15 :
+                        perf_period < 256 ? PERF_due_16_255 :
+                        perf_period < 4096 ? PERF_due_256_4095 : PERF_due_4096_plus, 1);
+    }
+}
+#endif
+
 /* Distance to the nearest INTERNAL device event, mask-blind (i_mask =
  * all-unmasked). This is the chunking bound for catch-up: the sio/cdrom/dma
  * *_advance() functions fire at most ONE event boundary per call (their
@@ -297,12 +325,22 @@ uint64_t g_psx_cycle_fast_limit = 0;
  * byte; CD sector trains) replay event-by-event, and so events armed while
  * their IRQ is masked in I_MASK still process on time (games poll I_STAT). */
 static uint32_t devices_cycles_to_next_internal_event(void) {
+    PERF_DEVICE(q_internal);
     uint32_t best = interrupts_cycles_to_vblank();   /* frame pacing always */
+#ifdef PSX_PERF_FILE
+    uint32_t interrupts_until = best;
+#endif
     uint32_t t = timers_cycles_to_irq(0xFFFFFFFFu);  if (t < best) best = t;
     uint32_t c = cdrom_cycles_to_irq(0xFFFFFFFFu);   if (c < best) best = c;
     uint32_t d = dma_cycles_to_internal_event();     if (d < best) best = d;
     uint32_t s = sio_cycles_to_irq(0xFFFFFFFFu);     if (s < best) best = s;
     uint32_t a = psx_spu_sample_event_cycles_to_next(); if (a < best) best = a;
+#ifdef PSX_PERF_FILE
+    /* Strict minima above give ties to the first query. */
+    perf_nearest = best == interrupts_until ? PERF_due_vblank :
+                   best == t ? PERF_due_timers : best == c ? PERF_due_cd :
+                   best == d ? psx_perf_dma_source : best == s ? PERF_due_sio : PERF_due_spu;
+#endif
     if (best == 0) best = 1;    /* due/overdue: process within one cycle */
     return best;
 }
@@ -314,6 +352,7 @@ static uint32_t devices_cycles_to_next_internal_event(void) {
  * tens of thousands of host-side re-detections per second. VBlank remains an
  * unconditional ceiling so frame pacing is never crossed in one jump. */
 static uint32_t devices_cycles_to_next_idle_event(void) {
+    PERF_DEVICE(q_idle);
     extern uint32_t i_mask;
     uint32_t best = interrupts_cycles_to_vblank();
     uint32_t t = timers_cycles_to_irq(i_mask);  if (t < best) best = t;
@@ -338,17 +377,108 @@ uint32_t psx_idle_cycles_to_next_observable_event(void) {
 
 static void psx_devices_recompute_deadline(void) {
     uint32_t next = devices_cycles_to_next_internal_event();
+#ifdef PSX_PERF_FILE
+    perf_published = next > PSX_DEADLINE_HARD_CAP ? PERF_due_cap : perf_nearest;
+#endif
     if (next > PSX_DEADLINE_HARD_CAP) next = PSX_DEADLINE_HARD_CAP;
     if (psx_cycle_sample_period && s_next_cycle_sample > psx_cycle_count) {
         uint64_t d = s_next_cycle_sample - psx_cycle_count;
-        if (d < next) next = (uint32_t)d;
+        if (d < next) {
+#ifdef PSX_PERF_FILE
+            perf_published = PERF_due_sample;
+#endif
+            next = (uint32_t)d;
+        }
     }
     psx_next_service_cycle = psx_cycle_count + (uint64_t)next;
+#ifdef PSX_PERF_FILE
+    perf_period = next;
+    perf_deadline = psx_next_service_cycle;
+#endif
+}
+
+/* ===== F6b: MDEC DMA-out fast path (PSX_F6B_MDEC_OUT, default ON) ============
+ * The chunked catch-up loop below visits the devices once per DMA word (every
+ * 14 cycles while an MDEC->RAM transfer runs): ~3.4 advances and six deadline
+ * queries per word. When the whole remaining window ends STRICTLY before the
+ * next event of every other device, nothing but ch1's own words happens in it,
+ * so the words are written at their own cycles (dma.c) and every other device
+ * is advanced ONCE over the window -- the same step the loop already takes when
+ * a window holds no event. Anything else (tie or event inside the window, end
+ * of transfer, drain of the MDEC output, another DMA channel moving, CD audio /
+ * lid / queued command / pending response) returns 0 and the unchanged loop
+ * runs from the start. PSX_F6B_MDEC_OUT=0 disables it (astra2 behaviour). */
+static int s_f6b_mdec_out = -1;
+
+static int f6b_mdec_out_enabled(void) {
+    if (s_f6b_mdec_out < 0) {
+        const char *e = getenv("PSX_F6B_MDEC_OUT");
+        s_f6b_mdec_out = !(e && e[0] == '0');
+    }
+    return s_f6b_mdec_out;
+}
+
+/* advance_devices() minus dma_advance(): with every other DMA channel idle and
+ * ch1 already moved by dma_mdec_out_fast_run(), dma_advance() has no effect. */
+static void advance_devices_no_dma(uint32_t c) {
+    PERF_DEVICE(advances);
+    psx_cycle_count += (uint64_t)c;
+    sio_advance(c);
+    cdrom_advance(c);
+    timers_advance(c);
+    interrupts_advance_cycles(c);
+    psx_spu_sample_event_service();
+}
+
+/* Returns 1 if the service window [psx_cycle_count, +window) was fully done. */
+static int mdec_out_fast_try(uint32_t window) {
+    uint32_t first = 0, n = 0;
+    switch (dma_mdec_out_fast_probe(window, &first, &n)) {
+    case DMA_MO_OK: break;
+    case DMA_MO_COMPETE:  PERF_DEVICE(mo_fb_compete);  return 0;
+    case DMA_MO_NOTREADY: PERF_DEVICE(mo_fb_notready); return 0;
+    case DMA_MO_ACCUM:    PERF_DEVICE(mo_fb_accum);    return 0;
+    case DMA_MO_NOWORDS:  PERF_DEVICE(mo_fb_nowords);  return 0;
+    case DMA_MO_END:      PERF_DEVICE(mo_fb_end);      return 0;
+    default: return 0;                       /* no plain ch1 transfer */
+    }
+    if (!cdrom_window_is_plain()) { PERF_DEVICE(mo_fb_cd); return 0; }
+    /* Nearest event of every device except ch1 (mask-blind, as the loop). */
+    uint32_t m = interrupts_cycles_to_vblank();
+    uint32_t t = timers_cycles_to_irq(0xFFFFFFFFu);  if (t < m) m = t;
+    uint32_t c = cdrom_cycles_to_irq(0xFFFFFFFFu);   if (c < m) m = c;
+    uint32_t s = sio_cycles_to_irq(0xFFFFFFFFu);     if (s < m) m = s;
+    uint32_t a = psx_spu_sample_event_cycles_to_next(); if (a < m) m = a;
+#ifdef PSX_PERF_FILE
+    {
+        uint32_t g = m > 4096u ? 4096u : m;
+        PERF_DEVICE(mo_gap_n);
+        perf_device_add(PERF_mo_gap_cycles, g);
+        perf_device_add(m <= 14u ? PERF_mo_gap_le14 : m <= 28u ? PERF_mo_gap_15_28 :
+                        m <= 100u ? PERF_mo_gap_29_100 : PERF_mo_gap_gt100, 1u);
+    }
+#endif
+    if (m <= window) {
+#ifdef PSX_PERF_FILE
+        if (m >= first && (m - first) % 14u == 0u) PERF_DEVICE(mo_fb_tie);
+        if (m <= first) PERF_DEVICE(mo_fb_other_first);
+        else PERF_DEVICE(mo_fb_other_inside);
+#endif
+        return 0;
+    }
+    PERF_DEVICE(mo_fast_svc);
+    dma_mdec_out_fast_run(window, n);
+    advance_devices_no_dma(window);
+    interrupts_service_scheduled_events();
+    return 1;
 }
 
 void psx_devices_service_to_now(void) {
     if (g_psx_guest_time_frozen) { psx_cycle_freeze_tick(); return; }
     if (s_in_device_service) return;                 /* device code charged cycles: absorb */
+#ifdef PSX_PERF_FILE
+    perf_service(psx_cycle_count);
+#endif
     if (g_plp_cycle_diag) g_plp_svc_calls++;
     g_psx_cycle_fast_limit = 0;
     s_in_device_service = 1;
@@ -359,8 +489,13 @@ void psx_devices_service_to_now(void) {
          * and no chunk ever skips OVER a device event boundary. */
         psx_cycle_count = s_devices_synced_cycle;
         interrupts_service_scheduled_events();
+#ifdef PSX_PERF_FILE
+        const uint32_t perf_w0 = dma_perf_mdec_out_words();
+#endif
+        const int mdec_out_fast = f6b_mdec_out_enabled() && !g_event_step_conservative;
         while (psx_cycle_count < target) {
             uint32_t remaining = (uint32_t)(target - psx_cycle_count);
+            if (mdec_out_fast && mdec_out_fast_try(remaining)) continue;
             uint32_t step = remaining;
             uint32_t to_ev = devices_cycles_to_next_internal_event();
             if (to_ev > 0 && to_ev < step) step = to_ev;
@@ -380,6 +515,13 @@ void psx_devices_service_to_now(void) {
             advance_devices(step);
             interrupts_service_scheduled_events();
         }
+#ifdef PSX_PERF_FILE
+        {
+            uint32_t w = dma_perf_mdec_out_words() - perf_w0;
+            perf_device_add(w == 0 ? PERF_mo_svc_w0 : w == 1 ? PERF_mo_svc_w1 :
+                            w == 2 ? PERF_mo_svc_w2 : PERF_mo_svc_w3p, 1u);
+        }
+#endif
         s_devices_synced_cycle = target;
     }
     psx_cycle_sample_check(target);
@@ -440,6 +582,8 @@ void psx_devices_mmio_sync_fast(void) {
  * g_event_step_conservative diagnostic; also keeps the deadline-path state
  * coherent so the two can interleave (the runtime toggle flips mid-run). */
 static void psx_advance_cycles_exact(uint32_t cycles) {
+    PERF_DEVICE(svc);
+    PERF_DEVICE(svc_exact);
 #ifdef PSX_COSIM
     /* First-divergence oracle: the guest-cycle counter is the ONLY clock both backends
      * share identically, so it is the alignment point for the full-state hash. */
@@ -757,6 +901,312 @@ void psx_idle_note_check(CPUState *cpu, uint32_t check_pc) {
 #endif
 }
 
+/* ===== F6b: salto exacto de la espera de StGetNext (PSX_F6B_ST_WAIT) ===========
+ * 0 = original, 1 = predice sin saltar y compara con lo que ocurre, 2 = salta
+ * (por defecto). Bucle del overlay MOVIE.BIN (0x800E0000), funcion 0x800E1608:
+ *   800E1624 jal StGetNext(0x800416AC) -> 80041708 -> 8004175C (jr ra, v0=1)
+ *   -> 800E162C (beq v0,0; delay: s0--) -> 800E1634 (bne s0,0 -> 800E1624).
+ * Solo el camino con estado de la entrada distinto de 1 y 2, sin escrituras.
+ * Ancla: la llamada psx_check_interrupts_at(resume_pc = 0x800E1624) del borde
+ * 1634->1624, con los ciclos ya publicados (la hace el codigo generado antes de
+ * llamar) y sin IRQ entregable. Cada vuelta anota la secuencia de chequeos
+ * (psx_check_interrupts_at) entre dos anclas.
+ *
+ * Por que el salto es exacto: la vuelta es una funcion determinista de (estado
+ * de CPU incl. pipeline de cargas, icache, RAM leida). Si dos anclas seguidas
+ * muestran el mismo estado salvo s0 (-1), mismo coste q de ciclos, la misma
+ * secuencia, cero stores/MMIO/IRQ entregadas/cambios de etiquetas del icache y
+ * la RAM leida coincide con los registros, la vuelta siguiente es identica.
+ * Hasta el siguiente servicio de dispositivos (psx_next_service_cycle, que ya
+ * incluye vblank, timers, CD, SIO, DMA, SPU, muestreo y tope duro) nada puede
+ * cambiar la RAM ni I_STAT, asi que k = min(s0-1, floor((D-1)/q)) vueltas
+ * completas dejan el reloj en <= plazo-1: en ejecucion real tampoco habria
+ * servicio en ellas. Se resta k a s0, se cobra k*q con psx_advance_cycles (sin
+ * servicio) y la vuelta que cruza el plazo o agota s0 corre de verdad. */
+extern uint32_t g_psx_icache_mut;
+uint32_t g_f6b_st_watch = 1u;   /* 0 apagado, 1 solo ancla, 2 siguiendo la vuelta */
+static int s_st_mode = -1;
+
+#define ST_ANCHOR_PC 0x800E1624u
+enum { ST_SEQ_MAX = 12, ST_MIN_STREAK = 2, ST_Q_MAX = 32768, ST_SKIP_CAP_CYCLES = 1200000 };
+static const uint32_t k_st_seq6[6] = { 0x800416ACu, 0x80041708u, 0x8004175Cu,
+                                       0x800E162Cu, 0x800E1634u, ST_ANCHOR_PC };
+/* Igual, con el chequeo extra de la entrada del despachador (mismo PC dos veces). */
+static const uint32_t k_st_seq7[7] = { 0x800416ACu, 0x800416ACu, 0x80041708u,
+                                       0x8004175Cu, 0x800E162Cu, 0x800E1634u,
+                                       ST_ANCHOR_PC };
+
+typedef struct {
+    uint32_t gpr[32], hi, lo, cop0[32], gte_data[32], gte_ctrl[32];
+    uint64_t muldiv_ts_done, gte_ts_done;
+    uint8_t  read_absorb[33], read_absorb_which, read_fudge, ld_which_t;
+    uint32_t ld_absorb;
+} StSnap;
+
+static struct {
+    int      track;                 /* 1 = siguiendo una vuelta */
+    uint32_t n;                     /* chequeos anotados en la vuelta (sin el ancla) */
+    uint32_t pcs[ST_SEQ_MAX];
+    uint32_t prev_n;                /* secuencia de la vuelta anterior */
+    uint32_t prev_pcs[ST_SEQ_MAX];
+    StSnap   ref;                   /* estado en el ancla anterior */
+    uint64_t ref_cycle, ref_stores, ref_mmio, ref_irqs;
+    uint32_t ref_mut, ref_maint;
+    uint32_t q, streak;
+    int      pred;                  /* modo 1: prediccion en curso */
+    uint32_t pred_k, pred_i, pred_q, pred_s0;
+    uint64_t pred_c0;
+} st;
+
+#ifdef PSX_PERF_FILE
+#define ST_ADD(name, v) perf_device_add(PERF_##name, (v))
+#else
+#define ST_ADD(name, v) ((void)(v))
+#endif
+#ifdef PSX_PERF_FILE
+static uint32_t st_perf_svc0, st_perf_words0;
+#define ST_PERF_MARK() do { \
+        st_perf_svc0 = atomic_load_explicit(&psx_device_counts[PERF_svc], memory_order_relaxed); \
+        st_perf_words0 = dma_perf_mdec_out_words(); } while (0)
+#define ST_PERF_LAP() do { \
+        perf_device_add(PERF_st_svc, atomic_load_explicit(&psx_device_counts[PERF_svc], \
+                        memory_order_relaxed) - st_perf_svc0); \
+        perf_device_add(PERF_st_words, dma_perf_mdec_out_words() - st_perf_words0); \
+        ST_PERF_MARK(); } while (0)
+#else
+#define ST_PERF_MARK() do { } while (0)
+#define ST_PERF_LAP() do { } while (0)
+#endif
+
+static void st_reset(void) {
+    st.track = 0; st.n = 0; st.prev_n = 0; st.streak = 0; st.q = 0; st.pred = 0;
+    g_f6b_st_watch = 1u;
+}
+
+static void st_init(void) {
+    const char *e = getenv("PSX_F6B_ST_WAIT");
+    s_st_mode = 2;                                   /* por defecto: salta */
+    if (e && e[0] >= '0' && e[0] <= '2' && e[1] == '\0') s_st_mode = e[0] - '0';
+#ifdef PSX_COSIM
+    s_st_mode = 0;
+#endif
+    st_reset();
+    if (s_st_mode == 0) g_f6b_st_watch = 0u;
+}
+
+static void st_snap(const CPUState *cpu, StSnap *s) {
+    memcpy(s->gpr, cpu->gpr, sizeof s->gpr);
+    s->hi = cpu->hi; s->lo = cpu->lo;
+    memcpy(s->cop0, cpu->cop0, sizeof s->cop0);
+    memcpy(s->gte_data, cpu->gte_data, sizeof s->gte_data);
+    memcpy(s->gte_ctrl, cpu->gte_ctrl, sizeof s->gte_ctrl);
+    s->muldiv_ts_done = cpu->muldiv_ts_done;
+    s->gte_ts_done = cpu->gte_ts_done;
+    memcpy(s->read_absorb, cpu->read_absorb, sizeof s->read_absorb);
+    s->read_absorb_which = cpu->read_absorb_which;
+    s->read_fudge = cpu->read_fudge;
+    s->ld_which_t = cpu->ld_which_t;
+    s->ld_absorb = cpu->ld_absorb;
+}
+
+/* Igual salvo gpr[16] (s0), que se compara aparte. */
+static int st_same_but_s0(const StSnap *a, const StSnap *b) {
+    for (int i = 0; i < 32; i++)
+        if (i != 16 && a->gpr[i] != b->gpr[i]) return 0;
+    return a->hi == b->hi && a->lo == b->lo &&
+           memcmp(a->cop0, b->cop0, sizeof a->cop0) == 0 &&
+           memcmp(a->gte_data, b->gte_data, sizeof a->gte_data) == 0 &&
+           memcmp(a->gte_ctrl, b->gte_ctrl, sizeof a->gte_ctrl) == 0 &&
+           a->muldiv_ts_done == b->muldiv_ts_done && a->gte_ts_done == b->gte_ts_done &&
+           memcmp(a->read_absorb, b->read_absorb, sizeof a->read_absorb) == 0 &&
+           a->read_absorb_which == b->read_absorb_which &&
+           a->read_fudge == b->read_fudge && a->ld_which_t == b->ld_which_t &&
+           a->ld_absorb == b->ld_absorb;
+}
+
+/* Entorno: todo lo que hace inexacto o inutil saltar. 1 = se puede. */
+static int st_env_ok(void) {
+    extern int g_ls_replay_active, g_ls_mode, g_precise_mode, g_psx_call_bail;
+    extern int g_psx_precise_slice, g_psx_guest_time_frozen;
+    extern volatile int g_ds_recording;
+    extern int psx_get_in_exception(void);
+    extern int psx_netplay_active(void);
+    extern int psx_selfcheck_enabled(void);
+    extern int psx_rewind_enabled(void);
+    extern int device_trace_is_armed(void);
+#ifndef PSX_NO_DEBUG_TOOLS
+    extern volatile int g_psx_diag_store, g_psx_diag_block, g_psx_diag_call,
+                        g_psx_diag_gp0, g_psx_diag_disp;
+    if (g_psx_diag_store | g_psx_diag_block | g_psx_diag_call |
+        g_psx_diag_gp0 | g_psx_diag_disp) return 0;
+#endif
+    if (g_ls_replay_active || g_event_step_conservative || g_psx_guest_time_frozen ||
+        psx_in_device_service || s_in_device_service || s_cycle_replay_active ||
+        PSX_GCS_ACTIVE() || g_psx_cyc_local_acc || g_ls_mode || g_ds_recording ||
+        g_precise_mode || g_psx_call_bail || g_psx_precise_slice) return 0;
+    if (psx_get_in_exception() || psx_netplay_active() || psx_selfcheck_enabled() ||
+        psx_rewind_enabled() || device_trace_is_armed()) return 0;
+    return 1;
+}
+
+static uint32_t st_ram_word(uint32_t addr) {
+    uint32_t v;
+    memcpy(&v, g_psx_ram + ((addr & 0x1FFFFFFFu) & g_psx_ram_mask), sizeof v);
+    return v;
+}
+
+static uint32_t st_fnv(uint32_t lo, uint32_t hi) {
+    uint32_t h = 0x811C9DC5u;
+    for (uint32_t a = lo; a <= hi; a += 4u) {
+        uint32_t w = st_ram_word(a);
+        for (int b = 0; b < 4; b++) { h ^= (w >> (8 * b)) & 0xFFu; h *= 0x01000193u; }
+    }
+    return h;
+}
+
+/* Identidad del codigo (bytes del overlay MOVIE.BIN en 0x800E1608..163C y de
+ * StGetNext en 0x800416AC..80041760, hashes FNV-1a de MOVIE.BIN / SLPM_870.56) y
+ * relectura de los datos que la vuelta consulto (indice, base, estado). */
+static int st_code_data_ok(const CPUState *cpu) {
+    if (st_fnv(0x800E1608u, 0x800E163Cu) != 0xA6137E77u) return 0;
+    if (st_fnv(0x800416ACu, 0x80041760u) != 0xF5714AD5u) return 0;
+    uint32_t idx = st_ram_word(0x8007D360u), base = st_ram_word(0x8007EA54u);
+    uint32_t entry = base + (idx << 5);
+    if (entry != cpu->gpr[6] || (entry & 0x1FFFFFFFu) >= 0x00800000u) return 0;
+    uint32_t w = st_ram_word(entry & ~3u);
+    uint32_t state = (entry & 2u) ? (w >> 16) : (w & 0xFFFFu);
+    if (state != cpu->gpr[3] || state == 1u || state == 2u) return 0;
+    return cpu->gpr[2] == 1u && cpu->gpr[31] == 0x800E162Cu;
+}
+
+/* Nuevo estado de referencia = el del ancla actual (la secuencia no se toca). */
+static void st_ref_update(const CPUState *cpu) {
+    extern uint64_t g_guest_store_count, g_mmio_access_count, g_irq_deliver_count;
+    st_snap(cpu, &st.ref);
+    st.ref_cycle = psx_cycle_count;
+    st.ref_stores = g_guest_store_count;
+    st.ref_mmio = g_mmio_access_count;
+    st.ref_irqs = g_irq_deliver_count;
+    st.ref_mut = g_psx_icache_mut;
+    st.ref_maint = psx_interrupt_fast_maintenance();
+    ST_PERF_MARK();
+}
+
+/* La vuelta anotada pasa a ser la secuencia de referencia; empieza otra. */
+static void st_seq_commit(void) {
+    st.prev_n = st.n;
+    memcpy(st.prev_pcs, st.pcs, sizeof st.pcs);
+    st.n = 0;
+}
+
+/* Vuelta valida con q estable: calcula k y predice (modo 1) o salta (modo 2). */
+static void st_try_skip(CPUState *cpu, uint32_t q, uint32_t checks) {
+    uint32_t s0 = cpu->gpr[16];
+    if (s0 < 2u) { PERF_DEVICE(st_rej_s0); return; }
+    if (psx_next_service_cycle == 0u || psx_next_service_cycle <= psx_cycle_count) {
+        PERF_DEVICE(st_rej_dead); return;
+    }
+    uint64_t D = psx_next_service_cycle - psx_cycle_count;
+    if (D <= (uint64_t)q) { PERF_DEVICE(st_rej_dead); return; }
+    uint64_t kk = (D - 1u) / q;
+    if (kk > (uint64_t)(s0 - 1u)) kk = s0 - 1u;
+    if (kk > (uint64_t)(ST_SKIP_CAP_CYCLES / q)) kk = (uint64_t)(ST_SKIP_CAP_CYCLES / q);
+    /* Mantenimiento (savestate_poll, depurador...): ninguna de las k*checks
+     * pasadas saltadas puede cruzar el multiplo de 0x4000 que la dispara. */
+    uint32_t room = 0x3FFFu - (psx_interrupt_fast_maintenance() & 0x3FFFu);
+    if (kk > (uint64_t)(room / checks)) kk = room / checks;
+    uint32_t k = (uint32_t)kk;
+    if (k == 0u) { PERF_DEVICE(st_rej_maint); return; }
+    if (!st_code_data_ok(cpu)) { PERF_DEVICE(st_rej_code); return; }
+    ST_ADD(st_pred, k);
+    if (s_st_mode == 1) {
+        st.pred = 1; st.pred_k = k; st.pred_i = 0; st.pred_q = q;
+        st.pred_s0 = s0; st.pred_c0 = psx_cycle_count;
+        return;
+    }
+    PERF_DEVICE(st_skip_n);
+    ST_ADD(st_skip, k);
+    ST_ADD(st_skip_cyc, k * q);
+    cpu->gpr[16] = s0 - k;
+    psx_interrupt_account_skipped_checks(k * checks);
+    psx_advance_cycles(k * q);   /* k*q <= D-1: no cruza el plazo, sin servicio */
+    st_ref_update(cpu);          /* nueva referencia = estado posterior al salto */
+}
+
+void psx_f6b_st_note(CPUState *cpu, uint32_t pc, int clean) {
+    extern uint64_t g_guest_store_count, g_mmio_access_count, g_irq_deliver_count;
+    if (s_st_mode < 0) st_init();
+    if (s_st_mode == 0) { g_f6b_st_watch = 0u; return; }
+    if (!st.track) {
+        if (pc != ST_ANCHOR_PC) return;
+        if (!clean) { PERF_DEVICE(st_rej_irq); return; }
+        if (!st_env_ok()) { PERF_DEVICE(st_rej_env); return; }
+        st.n = 0; st.streak = 0; st.q = 0; st.pred = 0; st.prev_n = 0;
+        st_ref_update(cpu);
+        st.track = 1;
+        g_f6b_st_watch = 2u;
+        return;
+    }
+    /* Siguiendo una vuelta. */
+    if (!clean) { PERF_DEVICE(st_rej_irq); st_reset(); return; }
+    if (pc != ST_ANCHOR_PC) {
+        if (st.n >= ST_SEQ_MAX) { PERF_DEVICE(st_rej_seq); st_reset(); return; }
+        st.pcs[st.n++] = pc;
+        return;
+    }
+    /* Ancla: cierra la vuelta. */
+    if (!st_env_ok()) { PERF_DEVICE(st_rej_env); st_reset(); return; }
+    const uint32_t n = st.n;
+    const int seq_ok =
+        (n == 5u && memcmp(st.pcs, k_st_seq6, 5u * sizeof(uint32_t)) == 0) ||
+        (n == 6u && memcmp(st.pcs, k_st_seq7, 6u * sizeof(uint32_t)) == 0);
+    if (!seq_ok) {
+        PERF_DEVICE(st_rej_seq);
+        if (st.pred) { PERF_DEVICE(st_pred_bad); }
+        st.streak = 0; st.q = 0; st.pred = 0;
+        st_ref_update(cpu); st.n = 0; st.prev_n = 0;
+        return;
+    }
+    StSnap now;
+    st_snap(cpu, &now);
+    const uint64_t cyc = psx_cycle_count;
+    const uint64_t dq = cyc - st.ref_cycle;
+    const uint32_t checks = n + 1u;
+    const int same_prev_seq = (st.streak == 0u) ||
+        (st.prev_n == n && memcmp(st.prev_pcs, st.pcs, n * sizeof(uint32_t)) == 0);
+    const int consistent =
+        dq > 0u && dq <= ST_Q_MAX && same_prev_seq &&
+        now.gpr[16] == st.ref.gpr[16] - 1u && st_same_but_s0(&st.ref, &now) &&
+        g_guest_store_count == st.ref_stores && g_mmio_access_count == st.ref_mmio &&
+        g_irq_deliver_count == st.ref_irqs && g_psx_icache_mut == st.ref_mut &&
+        psx_interrupt_fast_maintenance() - st.ref_maint == checks;
+    if (!consistent) {
+        PERF_DEVICE(st_rej_state);
+        if (st.pred) { PERF_DEVICE(st_pred_bad); }
+        st.streak = 0; st.q = 0; st.pred = 0;
+        st_ref_update(cpu);
+        st_seq_commit();              /* esta vuelta es la referencia de secuencia */
+        return;
+    }
+    PERF_DEVICE(st_laps);
+    ST_PERF_LAP();
+    const uint32_t q = (uint32_t)dq;
+    if (st.streak > 0u && q == st.q) st.streak++;
+    else { st.q = q; st.streak = 1u; }
+    if (st.pred) {   /* modo 1: compara con lo que de verdad ocurrio */
+        st.pred_i++;
+        if (q != st.pred_q || cyc != st.pred_c0 + (uint64_t)st.pred_i * st.pred_q ||
+            now.gpr[16] != st.pred_s0 - st.pred_i) {
+            PERF_DEVICE(st_pred_bad); st.pred = 0;
+        } else if (st.pred_i == st.pred_k) {
+            PERF_DEVICE(st_pred_ok); st.pred = 0;
+        }
+    }
+    st_ref_update(cpu);
+    st_seq_commit();
+    if (st.streak >= ST_MIN_STREAK && !st.pred) st_try_skip(cpu, q, checks);
+}
+
 /* Save-state restore: psx_cycle_count was just overwritten from the snapshot, so
  * the deadline-model bookkeeping (synced position + next deadline) is stale and
  * would try to replay a bogus gap. Re-anchor devices at the restored cycle and
@@ -777,6 +1227,7 @@ void psx_cycles_resync_after_restore(CPUState *cpu) {
     s_idle_have_snap = 0;
     s_idle_progress_reg = -2;
     s_idle_last_cycle = psx_cycle_count;
+    st_reset();   /* F6b PSX_F6B_ST_WAIT: referencia de otra linea de tiempo */
     /* GTE/muldiv completion deadlines and load-absorb give-back are host-only
      * absolute cycle stamps (not in BS_SEC_CPU). After a warm load they still
      * hold the pre-load live timeline; the next psx_gte_stall / muldiv_stall
@@ -1029,6 +1480,9 @@ static void freeze_restore_clock(const PsxCycleFreeze *save) {
     extern uint64_t g_psx_cycle_fast_limit;
     psx_cycle_count = save->cycle_count;
     psx_next_service_cycle = save->next_service;
+#ifdef PSX_PERF_FILE
+    perf_deadline = 0; /* restored deadlines have no recorded source */
+#endif
     g_psx_cycle_fast_limit = save->fast_limit;
 }
 

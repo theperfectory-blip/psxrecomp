@@ -10,6 +10,7 @@
  * processes events natively.
  */
 
+#include "perf_devices.h"
 #include "cdrom.h"
 #include "cdrom_irq.h"
 #include "cdrom_lid.h"
@@ -963,9 +964,10 @@ static void present_lid_open_irq_if_ready(void)
     s_lid_irq_pending = 0;
 }
 
-static void process_lid_state(void)
+static void process_lid_state(int guards)
 {
-    present_lid_open_irq_if_ready();
+    if (!guards || (s_lid_irq_pending && !irq_flag))
+        present_lid_open_irq_if_ready();
     if (!s_lid_irq_pending && cdrom_lid_close_if_due(&s_lid, psx_cycle_count)) {
         stat_reg &= (uint8_t)~(CDSTAT_ERROR | CDSTAT_READ | CDSTAT_PLAY |
                               CDSTAT_SEEK);
@@ -1014,8 +1016,11 @@ static void fire_cdrom_irq(void) {
     present_cdrom_irq();
 }
 
-static void refresh_cdrom_irq_line(void) {
-    present_cdrom_irq();
+static void refresh_cdrom_irq_line(int guards) {
+    if (!guards || (!cdrom_intc_request_latched &&
+                    cdrom_irq_mask_matches_reason(irq_enable, irq_flag) &&
+                    psx_cycle_count >= cdrom_irq_present_due))
+        present_cdrom_irq();
 }
 
 static int bcd_to_bin(uint8_t bcd) {
@@ -1811,9 +1816,16 @@ static int start_cdda_playback(int requested_track) {
     return 1;
 }
 
-static void process_cdda_stream(uint32_t cycles) {
+/* Keep the two sector buffers off the frequent idle advance path. */
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void process_cdda_stream(uint32_t cycles, int guards) {
     if (!cdda_playing) {
-        deliver_cdda_data_end();
+        if (!guards || (cdda_data_end_pending && !irq_flag))
+            deliver_cdda_data_end();
         return;
     }
     cdda_delay -= (int)cycles;
@@ -1854,7 +1866,8 @@ static void process_cdda_stream(uint32_t cycles) {
                 !iso_cdda_track_is_audio(iso_handle, next)) {
                 stop_cdda_playback();
                 cdda_data_end_pending = 1;
-                deliver_cdda_data_end();
+                if (!guards || (cdda_data_end_pending && !irq_flag))
+                    deliver_cdda_data_end();
             } else {
                 cdda_track = next;
             }
@@ -1866,7 +1879,8 @@ static void process_cdda_stream(uint32_t cycles) {
     if (cdda_playing && cdda_delay <= 0)
         cdda_delay = CDROM_SINGLE_SPEED_SECTOR_CYCLES;
 
-    deliver_cdda_data_end();
+    if (!guards || (cdda_data_end_pending && !irq_flag))
+        deliver_cdda_data_end();
 }
 
 static int data_fifo_ready(void) {
@@ -3032,6 +3046,7 @@ void cdrom_write(uint32_t addr, uint32_t value) {
  * presentation delay of an already-armed response, a pending second response,
  * or the next sector data-ready. See PRECISE_IRQ_SLICE.md. */
 uint32_t cdrom_cycles_to_irq(uint32_t i_mask) {
+    PERF_DEVICE(q_cd);
     if (!(i_mask & (1u << 2))) return 0xFFFFFFFFu;   /* IRQ_CDROM masked */
     uint32_t best = 0xFFFFFFFFu;
     /* Armed response awaiting presentation (raises bit2 at present_due). */
@@ -3063,13 +3078,32 @@ uint32_t cdrom_cycles_to_irq(uint32_t i_mask) {
     return best;
 }
 
+/* F6b MDEC-out fast path: nonzero when cdrom_advance() over a window that
+ * contains no cdrom_cycles_to_irq() event is guaranteed to be a pure countdown
+ * (no CD-DA/XA audio, lid, queued command, pending response/data-ready or
+ * deferred end-of-data), so one long call equals several short ones. */
+int cdrom_window_is_plain(void) {
+    return !cdda_playing && !cdda_data_end_pending && !xa_data_end_pending &&
+           !queued_cmd.pending && !s_lid_irq_pending && !s_lid.physical_open &&
+           !pending.pending && pending_present_due == 0 && !pending_dataready &&
+           !(reading && warm_route_consumer_blocked()) &&
+           /* refresh_cdrom_irq_line() would be a no-op */
+           (cdrom_intc_request_latched ||
+            !cdrom_irq_mask_matches_reason(irq_enable, irq_flag));
+}
+
 void cdrom_advance(uint32_t cycles) {
+    static int guards = -1;
+    if (guards < 0) {
+        const char *e = getenv("PSX_F6B_CD_GUARDS");
+        guards = !e || *e != '0';
+    }
     /* Presentation hold is absolute (cdrom_irq_present_due); refresh checks
      * it. Note: do NOT freeze CD during rollback Replay. MotK FMV skip resim
      * resumes into VLC/sector waits; frozen IRQs → no finish_frame hang.
      * Menu CD asymmetry is contained by no-invent during media + core POST. */
-    process_lid_state();
-    refresh_cdrom_irq_line();
+    process_lid_state(guards);
+    refresh_cdrom_irq_line(guards);
     process_pending(cycles);
     try_execute_queued_command();
     /* Release a scheduled data-ready once its delay has elapsed and the guest
@@ -3080,10 +3114,14 @@ void cdrom_advance(uint32_t cycles) {
             present_pending_dataready();
     }
     process_read_stream(cycles);
-    process_cdda_stream(cycles);
-    deliver_xa_data_end();
-    process_lid_state();
-    refresh_cdrom_irq_line();
+    if (!guards || cdda_playing)
+        process_cdda_stream(cycles, guards);
+    else if (cdda_data_end_pending && !irq_flag)
+        deliver_cdda_data_end();
+    if (!guards || (xa_data_end_pending && !irq_flag))
+        deliver_xa_data_end();
+    process_lid_state(guards);
+    refresh_cdrom_irq_line(guards);
 }
 
 void cdrom_tick(void) {

@@ -35,6 +35,14 @@ uint32_t dma_cycles_to_irq(uint32_t i_mask);
  * not merely the final IRQ. RAM-producing DMA must become visible at its
  * per-word due cycle even when guest code polls ordinary RAM instead of DICR. */
 uint32_t dma_cycles_to_internal_event(void);
+/* F6b MDEC DMA-out fast path (see dma.c): probe a service window, then run it. */
+enum { DMA_MO_NONE = 0, DMA_MO_OK, DMA_MO_COMPETE, DMA_MO_NOTREADY,
+       DMA_MO_ACCUM, DMA_MO_NOWORDS, DMA_MO_END };
+int  dma_mdec_out_fast_probe(uint32_t window, uint32_t *first, uint32_t *nwords);
+void dma_mdec_out_fast_run(uint32_t window, uint32_t n);
+#ifdef PSX_PERF_FILE
+uint32_t dma_perf_mdec_out_words(void);
+#endif
 /* Strict deliverability form for wait-loop elision: unlike the conservative
  * scheduler bound, ignores channel completions whose DICR IRQ is disabled. */
 uint32_t dma_cycles_to_deliverable_irq(uint32_t i_mask);

@@ -266,6 +266,59 @@ static inline void fp_record_mmio(uint32_t addr, uint32_t val, uint32_t pc)
     psx_fp_record_mmio(&s_fp, addr, val, pc);
 }
 
+/* A/B only. The emulation thread writes a complete first image, then
+ * changed 4 KiB pages. No read of live RAM from the TCP thread. */
+enum { FP_RAM_BYTES = 2 * 1024 * 1024, FP_PAGE = 4096, FP_PAGES = FP_RAM_BYTES / FP_PAGE };
+static FILE *s_fp_file;
+static uint8_t *s_fp_previous;
+static uint32_t s_fp_first, s_fp_next, s_fp_last;
+static int s_fp_error;
+
+static void fp_close_ram(int failed)
+{
+    if (fclose(s_fp_file) != 0) failed = 1;
+    s_fp_file = NULL;
+    free(s_fp_previous);
+    s_fp_previous = NULL;
+    s_fp_error = failed;
+}
+
+static void fp_record_ram(const FpEntry *e)
+{
+    extern uint8_t *memory_get_ram_ptr(void);
+    if (e->frame < s_fp_first) return;
+    if (e->frame != s_fp_next || !g_psx_diag_store || e->fp.quiet_count ||
+        psx_ram_live_bytes() != FP_RAM_BYTES) {
+        fp_close_ram(1);
+        return;
+    }
+    const uint8_t *ram = memory_get_ram_ptr();
+    uint8_t changed[FP_PAGES / 8] = {0};
+    for (unsigned p = 0; p < FP_PAGES; ++p) {
+        unsigned off = p * FP_PAGE;
+        if (e->frame == s_fp_first || memcmp(ram + off, s_fp_previous + off, FP_PAGE)) {
+            changed[p / 8] |= (uint8_t)(1u << (p % 8));
+            memcpy(s_fp_previous + off, ram + off, FP_PAGE);
+        }
+    }
+    /* Little-endian frame, absolute cycle, bitmap, pages in address order. */
+    if (fwrite(&e->frame, 4, 1, s_fp_file) != 1 ||
+        fwrite(&e->cyc, 8, 1, s_fp_file) != 1 ||
+        fwrite(changed, sizeof changed, 1, s_fp_file) != 1) {
+        fp_close_ram(1);
+        return;
+    }
+    for (unsigned p = 0; p < FP_PAGES; ++p) {
+        if ((changed[p / 8] & (1u << (p % 8))) &&
+            fwrite(s_fp_previous + p * FP_PAGE, FP_PAGE, 1, s_fp_file) != 1) {
+            fp_close_ram(1);
+            return;
+        }
+    }
+    ++s_fp_next;
+    if (e->frame == s_fp_last) fp_close_ram(0);
+}
+
 static void fp_snapshot(uint32_t frame)
 {
     FpEntry *e = &s_fp_ring[s_fp_head];
@@ -274,6 +327,7 @@ static void fp_snapshot(uint32_t frame)
     { extern uint64_t psx_get_cycle_count(void); e->cyc = psx_get_cycle_count(); }
     s_fp_head  = (s_fp_head + 1) % FP_RING_CAP;
     s_fp_total++;
+    if (s_fp_file) fp_record_ram(e);
 }
 
 /* ---- Layer-2 frame-gated ordered write recorder -------------------------
@@ -5566,6 +5620,41 @@ static void handle_frame_fingerprint(int id, const char *json)
     if (count > FP_RING_CAP) count = FP_RING_CAP;
     int flo = json_get_int(json, "frame_lo", -1);
     int fhi = json_get_int(json, "frame_hi", -1);
+    int token = json_get_int(json, "ram_token", 0);
+    if (token > 0) {
+        /* Only a numeric suffix is supplied over TCP. Require explicit
+         * startup tracing and never overwrite an existing recording. */
+        if (!env_flag("PSX_WTRACE") || !g_psx_diag_store || s_fmv_quiet ||
+            psx_ram_live_bytes() != FP_RAM_BYTES || s_fp_file ||
+            flo <= 0 || (uint64_t)flo <= s_frame_count || count < 600 ||
+            count > 4096 || fhi < flo || fhi - flo != count - 1) {
+            send_err(id, "need WTRACE, quiet off, 2 MiB and 600..4096 future frames");
+            return;
+        }
+        char file[64];
+        snprintf(file, sizeof file, "f6b_%d.ram", token);
+        s_fp_previous = malloc(FP_RAM_BYTES);
+        if (!s_fp_previous) { send_err(id, "oom"); return; }
+        s_fp_file = fopen(file, "wbx");
+        if (!s_fp_file) {
+            free(s_fp_previous);
+            s_fp_previous = NULL;
+            send_err(id, "cannot create RAM file");
+            return;
+        }
+        s_fp_first = s_fp_next = (uint32_t)flo;
+        s_fp_last = (uint32_t)fhi;
+        s_fp_error = 0;
+        send_fmt("{\"id\":%d,\"ok\":true,\"ram_file\":\"%s\"}", id, file);
+        return;
+    }
+    if (json_get_int(json, "require_ram", 0) &&
+        (s_fp_file || s_fp_error || (uint32_t)flo != s_fp_first ||
+         (uint32_t)fhi != s_fp_last || s_fp_next != s_fp_last + 1)) {
+        send_err(id, "incomplete RAM capture");
+        return;
+    }
+
 
     uint32_t avail = (s_fp_total < FP_RING_CAP) ? (uint32_t)s_fp_total : FP_RING_CAP;
     uint32_t start = (s_fp_total < FP_RING_CAP) ? 0 : s_fp_head;
@@ -17890,6 +17979,7 @@ void debug_server_poll(void)
 void debug_server_record_frame(void)
 {
     if (s_fmv_quiet) {
+        if (s_fp_file) fp_close_ram(1);
         s_history_count = s_frame_count + 1;
         s_frame_count++;
         return;

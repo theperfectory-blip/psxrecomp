@@ -28,6 +28,16 @@
 #define _GNU_SOURCE 1   /* REG_RIP, dladdr */
 #endif
 #include "host_sampler.h"
+#include "perf_devices.h"
+#ifdef PSX_PERF_FILE
+_Atomic(uint32_t) psx_device_counts[PERF_COUNT];
+enum PerfDeviceCounter psx_perf_dma_source;
+/* Hot-block table (perf_devices.h): written by the emulation thread only. */
+uint32_t psx_blk_pc[PERF_BLK_SLOTS];
+uint32_t psx_blk_cnt[PERF_BLK_SLOTS];
+uint32_t psx_blk_lost;
+_Atomic(uint32_t) psx_blk_request;
+#endif
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -131,7 +141,6 @@ static volatile uint64_t s_perf_stage[PERF_STAGE_COUNT];
 static uint8_t s_perf_buf[PERF_BUF_SAMPLES * PERF_SAMPLE_SIZE];
 static size_t s_perf_buf_len;
 static uint16_t s_perf_sec = 0xFFFF;
-static uint64_t s_perf_last_flush_sec = 0xFFFFFFFFull;
 static uint64_t s_perf_last_frames;
 static uint64_t s_perf_last_render_ns;
 static uint64_t s_perf_last_pt_ns;
@@ -147,6 +156,11 @@ static volatile LONG s_perf_done;
 /* x86d: modules, GL counters and the renderer sheet. */
 static FILE *s_perf_info;
 static FILE *s_perf_mods;
+static FILE *s_perf_blk;                 /* perfil_FECHA_bloques.tsv */
+static struct { uint32_t pc, cnt; } s_blk_top[PERF_BLK_TOP];
+static uint32_t s_blk_n, s_blk_total, s_blk_distinct, s_blk_lost_out;
+static uint16_t s_blk_sec;
+static _Atomic(uint32_t) s_blk_ready;    /* 1 = s_blk_* published, writer owns it */
 static PerfModuleSnap s_pmod;          /* tabla vigente */
 static int s_pmod_snapshot;            /* 1, 2, ... */
 static uint16_t s_pmod_desde;          /* segundo del ultimo snapshot */
@@ -492,6 +506,7 @@ static void perf_finish(void)
     if (s_perf_tsv) { fflush(s_perf_tsv); fclose(s_perf_tsv); s_perf_tsv = NULL; }
     if (s_perf_mods) { fflush(s_perf_mods); fclose(s_perf_mods); s_perf_mods = NULL; }
     if (s_perf_info) { fflush(s_perf_info); fclose(s_perf_info); s_perf_info = NULL; }
+    if (s_perf_blk) { fflush(s_perf_blk); fclose(s_perf_blk); s_perf_blk = NULL; }
     LeaveCriticalSection(&s_perf_lock);
     timeEndPeriod((UINT)s_perf_period_ms);
 }
@@ -524,6 +539,82 @@ static void perf_emit(uintptr_t pc, int role, int in_pass, uint16_t sec)
 
 /* One line per second: FPS, "juego %", frames, and the frame-stage split.
  * Stage times are milliseconds spent in that stage during the second. */
+static void perf_device_line(FILE *out, double wall_ms)
+{
+    static uint32_t previous[PERF_COUNT];
+    uint32_t delta[PERF_COUNT];
+    for (int i = 0; i < PERF_COUNT; ++i) {
+        uint32_t n = atomic_load_explicit(&psx_device_counts[i], memory_order_relaxed);
+        delta[i] = n - previous[i];
+        previous[i] = n;
+        fprintf(out, "\t%u", (unsigned)delta[i]);
+    }
+    uint32_t due = 0;
+    for (int i = PERF_due_1; i <= PERF_due_4096_plus; ++i)
+        due += delta[i];
+    fprintf(out, "\t%.3f\t%.3f\n", due ? (double)delta[PERF_due_cycles] / due : 0.0, wall_ms);
+}
+
+/* Emulation thread: the sampler asked (psx_blk_request) for the last second.
+ * Extract the top PERF_BLK_TOP blocks, clear the table, publish. */
+void psx_perf_block_flush(void)
+{
+    if (atomic_load_explicit(&s_blk_ready, memory_order_acquire))
+        return;                           /* previous result not written yet */
+    uint32_t n = 0, total = 0, distinct = 0;
+    for (uint32_t i = 0; i < PERF_BLK_SLOTS; ++i) {
+        uint32_t c = psx_blk_cnt[i];
+        if (!c) continue;
+        total += c;
+        distinct++;
+        if (n < PERF_BLK_TOP || c > s_blk_top[n - 1].cnt) {
+            uint32_t j = n < PERF_BLK_TOP ? n++ : PERF_BLK_TOP - 1u;
+            while (j > 0 && s_blk_top[j - 1].cnt < c) {
+                s_blk_top[j] = s_blk_top[j - 1];
+                --j;
+            }
+            s_blk_top[j].pc = psx_blk_pc[i];
+            s_blk_top[j].cnt = c;
+        }
+    }
+    s_blk_n = n;
+    s_blk_total = total;
+    s_blk_distinct = distinct;
+    s_blk_lost_out = psx_blk_lost;
+    memset(psx_blk_cnt, 0, sizeof psx_blk_cnt);
+    psx_blk_lost = 0;
+    atomic_store_explicit(&psx_blk_request, 0, memory_order_relaxed);
+    atomic_store_explicit(&s_blk_ready, 1, memory_order_release);
+}
+
+/* Sampler thread: write a published top-16 (one line per block). */
+static void perf_block_write(void)
+{
+    if (!s_perf_blk || !atomic_load_explicit(&s_blk_ready, memory_order_acquire))
+        return;
+    EnterCriticalSection(&s_perf_lock);
+    for (uint32_t i = 0; i < s_blk_n; ++i)
+        fprintf(s_perf_blk, "%u\t%u\t0x%08X\t%u\t%.2f\t%u\t%u\t%u\n",
+                (unsigned)s_blk_sec, (unsigned)(i + 1u), (unsigned)s_blk_top[i].pc,
+                (unsigned)s_blk_top[i].cnt,
+                s_blk_total ? 100.0 * s_blk_top[i].cnt / s_blk_total : 0.0,
+                (unsigned)s_blk_total, (unsigned)s_blk_distinct,
+                (unsigned)s_blk_lost_out);
+    fflush(s_perf_blk);
+    LeaveCriticalSection(&s_perf_lock);
+    atomic_store_explicit(&s_blk_ready, 0, memory_order_release);
+}
+
+/* Sampler thread, once per second: ask the emulation thread for the table. */
+static void perf_block_request(uint16_t sec)
+{
+    if (!s_perf_blk || atomic_load_explicit(&s_blk_ready, memory_order_acquire) ||
+        atomic_load_explicit(&psx_blk_request, memory_order_relaxed))
+        return;
+    s_blk_sec = sec;
+    atomic_store_explicit(&psx_blk_request, 1, memory_order_relaxed);
+}
+
 static void perf_second_line(uint16_t sec, uint64_t now)
 {
     uint64_t guest = 0, pacer = 0;
@@ -612,7 +703,7 @@ static void perf_second_line(uint16_t sec, uint64_t now)
                 "%u\t%.2f\t%.1f\t%llu\t%llu\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f"
                 "\t%llu\t%llu\t%.1f\t%llu\t%.1f\t%.1f\t%llu\t%.1f"
                 "\t%llu\t%llu\t%llu\t%.1f\t%llu\t%llu"
-                "\t%llu\t%.1f\t%.1f\n",
+                "\t%llu\t%.1f\t%.1f",
                 (unsigned)sec, fps, pct,
                 (unsigned long long)frames,
                 (unsigned long long)(frames - s_perf_last_frames),
@@ -635,6 +726,7 @@ static void perf_second_line(uint16_t sec, uint64_t now)
                 (unsigned long long)gc.swap_calls,
                 (double)gc.swap_ticks * 1000.0 / (double)s_perf_freq,
                 gl_ms);
+        perf_device_line(s_perf_tsv, wall_ms);
         fflush(s_perf_tsv);
         LeaveCriticalSection(&s_perf_lock);
     }
@@ -713,6 +805,17 @@ static void perf_open_files(void)
                    st.wSecond);
         sub[MAX_PATH + 7] = L'\0';
         s_perf_info = _wfopen(sub, L"wb");
+        _snwprintf(sub, MAX_PATH + 8,
+                   L"%lsperfil\\perfil_%04u%02u%02u_%02u%02u%02u_bloques.tsv",
+                   dir, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute,
+                   st.wSecond);
+        sub[MAX_PATH + 7] = L'\0';
+        s_perf_blk = _wfopen(sub, L"wb");
+        if (s_perf_blk) {
+            fputs("segundo\trango\tpc\tentradas\tpct_entradas\ttotal_entradas"
+                  "\tbloques_distintos\tentradas_perdidas\n", s_perf_blk);
+            fflush(s_perf_blk);
+        }
     }
     if (!s_perf_bin) {
         fprintf(stderr,
@@ -741,8 +844,11 @@ static void perf_open_files(void)
                  "gl_read_ms\tgl_read_calls\tgl_read_kb\t"
                  "gl_finish_calls\tgl_flush_calls\tgl_wait_calls\tgl_wait_ms\t"
                  "gl_fbo_changes\tgl_prog_changes\tgl_swap_calls\tgl_swap_ms\t"
-                 "gl_ms\n");
+                 "gl_ms");
         fwrite(tsv, 1, strlen(tsv), s_perf_tsv);
+#define PERF_COLUMN(name) "\t" #name
+        fputs(PSX_DEVICE_COUNTERS(PERF_COLUMN) "\tdue_mean\twall_ms\n", s_perf_tsv);
+#undef PERF_COLUMN
         fflush(s_perf_tsv);
     }
     if (s_perf_info) {
@@ -839,14 +945,17 @@ static DWORD WINAPI sampler_main(LPVOID arg) {
         /* File work only after every sampled thread is running again: a
          * suspended thread may hold the CRT lock that fwrite needs. */
         if (sec != s_perf_sec) {
-            if (s_perf_sec != 0xFFFF)
+            if (s_perf_sec != 0xFFFF) {
                 perf_second_line(s_perf_sec, now);
-            s_perf_sec = sec;
+                perf_block_request(s_perf_sec);
+            }
             perf_modules_refresh(sec);
         }
-        if (sec >= 60 && sec % 60 == 0 && sec != s_perf_last_flush_sec) {
-            s_perf_last_flush_sec = sec;
+        perf_block_write();
+        if (sec != s_perf_sec || sizeof s_perf_buf - s_perf_buf_len <
+            PERF_MAX_THREADS * PERF_SAMPLE_SIZE) {
             perf_flush();
+            s_perf_sec = sec;
         }
     }
 #else

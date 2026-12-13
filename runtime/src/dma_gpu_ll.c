@@ -1,3 +1,4 @@
+#include "perf_devices.h"
 #include "dma_gpu_ll.h"
 
 #include <string.h>
@@ -40,6 +41,7 @@ void dma_gpu_ll_cancel(DMAGPULinkedList *state) {
 }
 
 uint32_t dma_gpu_ll_cycles_to_event(const DMAGPULinkedList *state) {
+    PERF_DEVICE(q_gpu_ll);
     if (!state->active) return UINT32_MAX;
     return state->cycles_remaining ? state->cycles_remaining : 1u;
 }

@@ -656,6 +656,15 @@ static uint16_t  s_static_index_n[STATIC_INDEX_PAGES];
 static uint16_t  s_static_index_cap[STATIC_INDEX_PAGES];
 static uint8_t   s_static_index_off[STATIC_INDEX_PAGES];
 
+static int static_empty_page_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *e = getenv("PSX_F6B_EMPTY_PAGE");
+        enabled = !e || *e != '0';
+    }
+    return enabled;
+}
+
 static int static_index_enabled(void) {
     static int on = -1;
     if (on < 0) {
@@ -915,7 +924,10 @@ uint32_t psx_overlay_resident_crc_at(uint32_t phys, int *valid) {
      * list is usable), otherwise the exact linear walk. */
     const uint32_t page = phys >> STATIC_INDEX_PAGE_SHIFT;
     if (static_index_enabled() && page < (uint32_t)STATIC_INDEX_PAGES &&
-        !s_static_index_off[page] && s_static_index[page]) {
+        !s_static_index_off[page] &&
+        (s_static_index[page] || static_empty_page_enabled())) {
+        /* Every spanning slot indexes [lo_min, hi_max) clipped to RAM.
+         * A healthy unallocated page has n == 0, hence no stale pick either. */
         const uint32_t n = s_static_index_n[page];
         for (uint32_t k = 0; k < n; k++) {
             const uint32_t slot = s_static_index[page][k];

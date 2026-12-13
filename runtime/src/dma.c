@@ -12,6 +12,7 @@
  * Reference: nocash PSX specs, DuckStation src/core/dma.cpp
  */
 
+#include "perf_devices.h"
 #include "dma.h"
 #include "cdrom.h"
 #include "crash_trace.h"
@@ -629,6 +630,13 @@ static void finish_async_cdrom_transfer(uint32_t final_addr) {
     complete_transfer(3);
 }
 
+#ifdef PSX_PERF_FILE
+/* Running total of words moved on ch1 (both paths); psx_cycles.c bins the
+ * per-service delta. */
+static uint32_t s_perf_mdec_out_words;
+uint32_t dma_perf_mdec_out_words(void) { return s_perf_mdec_out_words; }
+#endif
+
 static void advance_mdec_channel(int ch, uint32_t cycles) {
     DMAAsyncChannel *a = &mdec_async[ch];
     if (!a->active) return;
@@ -714,6 +722,9 @@ static void advance_mdec_channel(int ch, uint32_t cycles) {
     if (mdec_writes_ram) { g_dma_cur_ch = -1; g_dma_exec_depth--; }
 
     if (moved == 0) return;
+#ifdef PSX_PERF_FILE
+    if (ch == 1) { perf_device_add(PERF_mo_words, moved); s_perf_mdec_out_words += moved; }
+#endif
 
     a->cycles_accum -= moved * cycles_per_word;
     channels[ch].madr = addr;
@@ -1196,6 +1207,7 @@ int dma_cdrom_transfer_active(void) {
  * and the exact countdown for delayed-complete channels. Over-slicing on a
  * channel whose DICR completion is masked is safe. See PRECISE_IRQ_SLICE.md. */
 uint32_t dma_cycles_to_irq(uint32_t i_mask) {
+    PERF_DEVICE(q_dma_irq);
     if (!(i_mask & (1u << 3))) return 0xFFFFFFFFu;   /* IRQ_DMA masked */
     uint32_t best = 0xFFFFFFFFu;
     const DMAAsyncChannel *async_ch[3] = { &mdec_async[0], &mdec_async[1], &cdrom_async };
@@ -1219,6 +1231,7 @@ uint32_t dma_cycles_to_irq(uint32_t i_mask) {
 }
 
 uint32_t dma_cycles_to_internal_event(void) {
+    PERF_DEVICE(q_dma);
     uint32_t best = 0xFFFFFFFFu;
 
     /* Async MDEC channels move one word whenever their cycle accumulator
@@ -1231,15 +1244,20 @@ uint32_t dma_cycles_to_internal_event(void) {
             !((channels[ch].chcr >> 24) & 1u) || !channel_enabled(ch))
             continue;
         uint32_t direction = channels[ch].chcr & 1u;
-        if ((ch == 0 && direction == 0) || (ch == 1 && direction != 0))
+        if ((ch == 0 && direction == 0) || (ch == 1 && direction != 0)) {
+            PERF_DMA_SOURCE(ch ? PERF_due_mdec_out : PERF_due_mdec_in);
             return 1u; /* invalid route is completed on the next DMA tick */
+        }
         if ((ch == 0 && !mdec_dma_write_ready()) ||
             (ch == 1 && !mdec_dma_read_ready()))
             continue;
         uint32_t cpw = ch == 0 ? DMA_MDEC_IN_CYCLES_PER_WORD
                                : DMA_MDEC_OUT_CYCLES_PER_WORD;
         uint32_t d = a->cycles_accum < cpw ? cpw - a->cycles_accum : 1u;
-        if (d < best) best = d;
+        if (d < best) {
+            best = d;
+            PERF_DMA_SOURCE(ch ? PERF_due_mdec_out : PERF_due_mdec_in);
+        }
     }
 
     /* CD-ROM DMA writes guest RAM incrementally. Expose each word on time;
@@ -1247,31 +1265,111 @@ uint32_t dma_cycles_to_internal_event(void) {
     if (cdrom_async.active && cdrom_async.remaining_words != 0 &&
         ((channels[3].chcr >> 24) & 1u) && channel_enabled(3)) {
         if ((channels[3].chcr & 1u) != 0) {
+            PERF_DMA_SOURCE(PERF_due_dma_cd);
             return 1u; /* unsupported RAM->CD direction cancels next tick */
         }
         if (cdrom_dma_ready()) {
             uint32_t d = cdrom_async.cycles_accum < DMA_CDROM_CYCLES_PER_WORD
                        ? DMA_CDROM_CYCLES_PER_WORD - cdrom_async.cycles_accum
                        : 1u;
-            if (d < best) best = d;
+            if (d < best) {
+                best = d;
+                PERF_DMA_SOURCE(PERF_due_dma_cd);
+            }
         }
     }
 
     if (gpu_linked_list.active && ((channels[2].chcr >> 24) & 1u) &&
         channel_enabled(2)) {
         uint32_t d = dma_gpu_ll_cycles_to_event(&gpu_linked_list);
-        if (d < best) best = d;
+        if (d < best) {
+            best = d;
+            PERF_DMA_SOURCE(PERF_due_dma_gpu);
+        }
     }
 
     for (int ch = 0; ch < 7; ch++) {
         if (delayed_complete[ch].active &&
-            delayed_complete[ch].cycles_remaining < best)
+            delayed_complete[ch].cycles_remaining < best) {
             best = delayed_complete[ch].cycles_remaining;
+            PERF_DMA_SOURCE(ch == 0 ? PERF_due_mdec_in : ch == 1 ? PERF_due_mdec_out :
+                            ch == 2 ? PERF_due_dma_gpu : ch == 3 ? PERF_due_dma_cd :
+                            PERF_due_dma_other);
+        }
     }
     return best;
 }
 
+/* ---- F6b: MDEC DMA-out fast path (astra3 section 1, option (a)+(c)) ----------
+ * Pure query (no side effects). For a service window of `window` cycles on a
+ * plain ch1 (MDEC -> RAM) transfer, report how many words fall due and when the
+ * first one does. "Plain" = nothing else is moving on the DMA side, ch1's
+ * accumulator is below one word, the output has more words than will be read
+ * (so neither the channel end nor the drain of the MDEC output is reached),
+ * i.e. the very words advance_mdec_channel(1) would move one per 14 cycles in
+ * the chunked service loop. Because every other DMA channel is idle, the DMA
+ * side contributes no event other than ch1's own words (rest-of-DMA deadline
+ * = none); the caller bounds the window by the non-DMA devices. */
+int dma_mdec_out_fast_probe(uint32_t window, uint32_t *first, uint32_t *nwords) {
+    const DMAAsyncChannel *a = &mdec_async[1];
+    if (!a->active || a->remaining_words == 0 ||
+        !((channels[1].chcr >> 24) & 1u) || !channel_enabled(1) ||
+        (channels[1].chcr & 1u) != 0u)
+        return DMA_MO_NONE;
+    if (mdec_async[0].active || cdrom_async.active || gpu_linked_list.active)
+        return DMA_MO_COMPETE;
+    for (int ch = 0; ch < 7; ch++)
+        if (delayed_complete[ch].active) return DMA_MO_COMPETE;
+    if (!mdec_dma_read_ready()) return DMA_MO_NOTREADY;
+    if (a->cycles_accum >= DMA_MDEC_OUT_CYCLES_PER_WORD) return DMA_MO_ACCUM;
+    uint64_t total = (uint64_t)a->cycles_accum + window;
+    uint64_t n = total / DMA_MDEC_OUT_CYCLES_PER_WORD;
+    if (n == 0) return DMA_MO_NOWORDS;
+    uint32_t cap = mdec_dma_out_words_before_drain();
+    if (a->remaining_words - 1u < cap) cap = a->remaining_words - 1u;
+    if (n > cap) return DMA_MO_END;
+    *first = DMA_MDEC_OUT_CYCLES_PER_WORD - a->cycles_accum;
+    *nwords = (uint32_t)n;
+    return DMA_MO_OK;
+}
+
+/* Execute what the probe promised: move `n` words, word j at cycle
+ * base + first + 14*j, exactly as advance_mdec_channel(1) does (same RAM write
+ * through psx_write_word, DMA-origin tags, address step and wrap), leave the
+ * channel accumulator/remaining/madr as the chunked path would after `window`
+ * cycles, and restore the clock to `base` (the caller then advances every
+ * other device once over the window). */
+void dma_mdec_out_fast_run(uint32_t window, uint32_t n) {
+    DMAAsyncChannel *a = &mdec_async[1];
+    const uint32_t cpw = DMA_MDEC_OUT_CYCLES_PER_WORD;
+    const int32_t addr_step = ((channels[1].chcr >> 1) & 1u) ? -4 : 4;
+    uint32_t addr = DMA_RAM_ADDR(channels[1].madr);
+    const uint64_t base = psx_cycle_count;
+    uint32_t off = cpw - a->cycles_accum;
+    g_dma_exec_depth += 2;   /* dma_advance() + advance_mdec_channel() levels */
+    g_dma_cur_ch = 1; g_dma_cur_bcr = channels[1].bcr;
+    g_dma_initiator_pc = s_dma_ch_initiator_pc[1];
+    for (uint32_t j = 0; j < n; j++, off += cpw) {
+        psx_cycle_count = base + off;
+        g_dma_cur_madr = addr;
+        psx_write_word(addr, mdec_dma_read_word());
+        addr = DMA_RAM_ADDR((addr + addr_step));
+    }
+    g_dma_cur_ch = -1;
+    g_dma_exec_depth -= 2;
+    psx_cycle_count = base;
+    a->remaining_words -= n;
+    a->cycles_accum = a->cycles_accum + window - n * cpw;
+    channels[1].madr = addr;
+#ifdef PSX_PERF_FILE
+    perf_device_add(PERF_mo_words, n);
+    perf_device_add(PERF_mo_fast_words, n);
+    s_perf_mdec_out_words += n;
+#endif
+}
+
 uint32_t dma_cycles_to_deliverable_irq(uint32_t i_mask) {
+    PERF_DEVICE(q_dma_visible);
     if (!(i_mask & (1u << 3))) return 0xFFFFFFFFu;
     uint32_t best = 0xFFFFFFFFu;
     const int async_num[3] = { 0, 1, 3 };

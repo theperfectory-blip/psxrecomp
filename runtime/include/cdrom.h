@@ -156,6 +156,8 @@ void cdrom_advance(uint32_t cycles);
 /* Cycle-budgeted precise event slicing: guest CPU cycles until a DELIVERABLE
  * CD-ROM IRQ (bit2 unmasked in i_mask). UINT32_MAX if none. */
 uint32_t cdrom_cycles_to_irq(uint32_t i_mask);
+/* F6b: 1 if a long cdrom_advance() over an event-free window equals short ones. */
+int cdrom_window_is_plain(void);
 
 /* Legacy frame-paced entry point for interpreter/oracle builds. */
 void cdrom_tick(void);

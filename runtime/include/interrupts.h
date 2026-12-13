@@ -130,6 +130,8 @@ void psx_irq_arm_compiled_resume_pc(uint32_t pc);
 uint64_t psx_last_irq_check_cycle(void);
 uint64_t psx_interrupt_total_checks(void);
 uint32_t psx_interrupt_fast_maintenance(void);
+/* F6b PSX_F6B_ST_WAIT: contabiliza n chequeos de vueltas saltadas (ruta rapida sin IRQ). */
+void psx_interrupt_account_skipped_checks(uint32_t n);
 
 /* Snapshot internal counters for the freeze_check diagnostic.  Any out_*
  * pointer may be NULL.  All counters are monotonically non-decreasing

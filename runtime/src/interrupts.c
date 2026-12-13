@@ -25,6 +25,7 @@
  *   entire handler call tree in one step.
  */
 
+#include "perf_devices.h"
 #include "interrupts.h"
 #include "mod_runtime.h"
 #include "psx_memory.h"
@@ -432,6 +433,7 @@ static int spu_sample_event_mode(void) {
 }
 
 uint32_t psx_spu_sample_event_cycles_to_next(void) {
+    PERF_DEVICE(q_spu);
     g_spu_sample_deadline_queries++;
     if (!spu_sample_event_mode()) {
         g_spu_sample_mode_rejects++;
@@ -518,6 +520,7 @@ void interrupts_service_scheduled_events(void) {
 }
 
 uint32_t interrupts_cycles_to_vblank(void) {
+    PERF_DEVICE(q_vblank);
     return psx_vblank_cycles_to_edge(cycles_since_vblank);
 }
 
@@ -1046,6 +1049,7 @@ void psx_restore_state_escape(void) {
  * takes the min. Every query is a conservative UNDER-estimate (smaller distance
  * => slice more => never run past an event), so this is too. */
 uint32_t cycles_to_next_event(void) {
+    PERF_DEVICE(q_next_event);
     uint32_t best = 0xFFFFFFFFu;
     /* VBLANK is paced here (interrupts.c owns cycles_since_vblank). The deferred
      * card-SIO case only pushes VBlank LATER, so this estimate stays a safe
@@ -1123,6 +1127,11 @@ void psx_check_interrupts(CPUState* cpu) {
     /* Frozen guest time (psx_cycle_freeze.h): no delivery, and no
      * check-boundary bookkeeping that the stock timeline would not do. */
     if (g_psx_guest_time_frozen) return;
+    PERF_DEVICE(irq_checks);
+#ifdef PSX_PERF_FILE
+    if ((i_stat & i_mask) || (cpu->cop0[COP0_CAUSE] & cpu->cop0[COP0_SR] & 0x0300u))
+        PERF_DEVICE(irq_pending);
+#endif
     psx_cyc_batch_flush();
     extern int g_ls_suppress_record;
     extern int psx_netplay_active(void);
@@ -1542,6 +1551,7 @@ irq_deliver_eval:
                                                   : s_compiled_interrupt_resume_pc;
         irq_record_outcome(EV_IRQ_DELIVER, 0, take_pc);
     }
+    PERF_DEVICE(irq_delivered);
     g_irq_deliver_count++;
     if ((i_stat & i_mask) & (1u << IRQ_VBLANK)) g_vblank_deliver_count++;
     if ((i_stat & i_mask) & (1u << IRQ_CDROM))  g_cdrom_deliver_count++;
@@ -2220,7 +2230,29 @@ irq_deliver_eval:
  * interrupts via psx_check_interrupts (cpu->pc / scratch sentinel). Forwarding
  * here gives the mmx6 baseline interrupt behavior — sufficient to build+run the
  * current generated code on the good baseline for instrumented comparison. */
+/* F6b PSX_F6B_ST_WAIT (psx_cycles.c): salto exacto del reintento de StGetNext.
+ * g_f6b_st_watch: 0 = apagado, 1 = solo el ancla 0x800E1624, 2 = siguiendo la
+ * vuelta (cada llamada se anota). Costo en reposo: una carga y una comparacion. */
+extern uint32_t g_f6b_st_watch;
+extern void psx_f6b_st_note(CPUState* cpu, uint32_t resume_pc, int clean);
+
+/* Cuenta las llamadas de chequeo que una vuelta saltada habria hecho por la ruta
+ * rapida sin IRQ (mismo efecto que n pasadas por psx_check_interrupts). */
+void psx_interrupt_account_skipped_checks(uint32_t n) {
+    s_fast_maintenance += n;
+    s_irq_path_entry += n;
+    s_irq_path_fast_none += n;
+}
+
 void psx_check_interrupts_at(CPUState* cpu, uint32_t resume_pc) {
+    PERF_DEVICE(irq_at);
+    PERF_BLOCK(resume_pc);
+    if (g_f6b_st_watch && (g_f6b_st_watch == 2u || resume_pc == 0x800E1624u)) {
+        psx_cyc_batch_flush(); /* idempotente: el chequeo de abajo lo hace igual */
+        psx_f6b_st_note(cpu, resume_pc,
+            !in_exception && !s_defer_switch_pending && (i_stat & i_mask) == 0u &&
+            (cpu->cop0[COP0_CAUSE] & cpu->cop0[COP0_SR] & 0x0300u) == 0u);
+    }
     uint32_t prev = s_compiled_interrupt_resume_pc;
     s_compiled_interrupt_resume_pc = resume_pc;
     psx_check_interrupts(cpu); /* flushes load-charge batch on entry */
@@ -2233,6 +2265,7 @@ int psx_interrupts_checked_at_current_cycle(uint32_t resume_pc) {
 }
 
 void psx_check_interrupts_dispatch_entry(CPUState* cpu, uint32_t resume_pc) {
+    PERF_DEVICE(irq_dispatch);
     if (psx_interrupts_checked_at_current_cycle(resume_pc)) {
         return;
     }

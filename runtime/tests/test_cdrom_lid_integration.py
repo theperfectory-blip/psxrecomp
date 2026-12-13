@@ -40,6 +40,6 @@ has_disc = function_body("has_disc")
 assert "cdrom_lid_media_ready" in has_disc
 
 advance = function_body("cdrom_advance")
-assert advance.count("process_lid_state()") >= 2
+assert advance.count("process_lid_state(guards)") >= 2
 
 print("PASS: timed CD lid integration guards")

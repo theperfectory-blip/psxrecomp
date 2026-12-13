@@ -14,6 +14,7 @@
  *   Timer 2: system clock or system/8
  */
 
+#include "perf_devices.h"
 #include "timers.h"
 #include "event_ring.h"
 #include "psx_video_timing.h"
@@ -238,6 +239,7 @@ static uint32_t timer_divisor(int t) {
  * run past a timer interrupt's architectural take cycle. Conservative: rounds
  * toward smaller distances. See PRECISE_IRQ_SLICE.md. */
 uint32_t timers_cycles_to_irq(uint32_t i_mask) {
+    PERF_DEVICE(q_timers);
     uint32_t best = 0xFFFFFFFFu;
     for (int t = 0; t < 3; t++) {
         if (!(i_mask & (1u << timer_irq[t]))) continue;   /* IRQ masked: not deliverable */

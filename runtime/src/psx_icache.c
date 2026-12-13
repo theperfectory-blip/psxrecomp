@@ -63,7 +63,12 @@ void psx_icache_shadow_abort(void) {
     s_icache_shadow_state = 0;
 }
 
+/* F6b PSX_F6B_ST_WAIT: sube con cualquier cambio de etiquetas (fallo, refill,
+ * store con IsC, reset); un acierto no lo toca. Solo host, no es estado del juego. */
+uint32_t g_psx_icache_mut = 0;
+
 void psx_icache_reset(void) {
+    g_psx_icache_mut++;
     g_psx_icache_active = psx_icache_enabled();
     for (int i = 0; i < 1024; i++) g_psx_icache_tv[i] = 0x1u;
 }
@@ -79,6 +84,7 @@ void psx_icache_fetch_miss(CPUState* cpu, uint32_t addr) {
     if (!g_psx_icache_active) return;
     uint32_t idx = (addr & 0xFFCu) >> 2;
     if (g_psx_icache_tv[idx] == addr) return;        /* HIT: +0, no give-back clear */
+    g_psx_icache_mut++;
 
     /* MISS — clear the pending load give-back (Beetle cpu.cpp:542-543). */
     cpu->read_absorb[cpu->read_absorb_which] = 0u;
@@ -134,6 +140,7 @@ void psx_icache_isc_store(uint32_t biu, uint32_t addr, uint32_t value) {
     if (!g_psx_icache_active) return;
     if (!(biu & PSX_BIU_ICACHE_ENABLE)) return;
     if (!(biu & (PSX_BIU_TAG_TEST | PSX_BIU_INVALIDATE | PSX_BIU_LOCK))) return;
+    g_psx_icache_mut++;
     uint32_t valid = (biu & PSX_BIU_TAG_TEST)
         ? ((value << ((addr & 0x3u) * 8u)) & 0xFu) : 0u;
     uint32_t line = addr & 0xFFFFFFF0u;

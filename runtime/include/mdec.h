@@ -18,6 +18,8 @@ uint32_t mdec_dma_write_words(const uint32_t *src, uint32_t max_words);
 uint32_t mdec_dma_read_words(uint32_t *dst, uint32_t max_words);
 int mdec_dma_write_ready(void);
 int mdec_dma_read_ready(void);
+/* Words readable from the DMA output without draining it (0 if none). */
+uint32_t mdec_dma_out_words_before_drain(void);
 
 /* FMV detector: nonzero if a colour (15/24-bit) MDEC decode ran within the
  * last `within_frames` vblanks. Streamed video decodes continuously; the

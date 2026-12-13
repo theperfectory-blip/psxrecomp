@@ -8,6 +8,7 @@
  *   Everything else         — fatal abort (unmapped)
  */
 
+#include "perf_devices.h"
 #include "cpu_state.h"
 #include "cdrom.h"
 #include "crash_trace.h"
@@ -1371,6 +1372,16 @@ static int mmio_f6b_enabled(void) {
 }
 
 static void mmio_pre_access(uint32_t addr) {
+#ifdef PSX_PERF_FILE
+    if      (addr >= 0x1F801820u && addr <= 0x1F801827u) PERF_DEVICE(mmio_mdec);
+    else if (addr >= 0x1F801080u && addr <= 0x1F8010FFu) PERF_DEVICE(mmio_dma);
+    else if (addr >= 0x1F801800u && addr <= 0x1F80180Fu) PERF_DEVICE(mmio_cd);
+    else if (addr >= 0x1F801100u && addr <= 0x1F80112Fu) PERF_DEVICE(mmio_timers);
+    else if (addr >= 0x1F801C00u && addr <= 0x1F801FFFu) PERF_DEVICE(mmio_spu);
+    else if (addr >= 0x1F801810u && addr <= 0x1F801817u) PERF_DEVICE(mmio_gpu);
+    else if (addr >= 0x1F801070u && addr <= 0x1F801077u) PERF_DEVICE(mmio_intc);
+    else PERF_DEVICE(mmio_other);
+#endif
     if (!mmio_f6b_enabled() || mmio_needs_full_device_sync(addr))
         psx_devices_mmio_sync();
     else
